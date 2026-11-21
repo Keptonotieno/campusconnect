@@ -1581,6 +1581,10 @@ class Database {
         ...(senderDomain ? { senderDomain } : {}),
         status: isFullyConfigured ? 'OPERATIONAL' : 'DEGRADED'
       });
+    } else if (id === 'firebase_firestore') {
+      const projectId = (mergedKeys.projectId || '').trim();
+      const databaseId = (mergedKeys.databaseId || '').trim();
+      isFullyConfigured = projectId.length > 0 && databaseId.length > 0;
     } else {
       isFullyConfigured = Object.values(mergedKeys).some(val => val.length > 0);
     }
@@ -1696,6 +1700,37 @@ class Database {
         handshakeDetail = `Live SMTP TLS handshake with ${target.keys.smtpHost}:${port} verified successfully. Sender: ${target.keys.senderEmail || 'notifications@campusconnect.app'}.`;
       } else {
         throw new Error('Cannot verify email handshake: Provide either a Resend API Key or full SMTP Host, Username, and Password.');
+      }
+    } else if (id === 'firebase_firestore') {
+      const projectId = (target.keys.projectId || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+      const databaseId = (target.keys.databaseId || process.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+      const apiKey = (target.keys.apiKey || process.env.VITE_FIREBASE_API_KEY || '').trim();
+
+      if (!projectId || !/^[a-z0-9-]+$/i.test(projectId)) {
+        throw new Error('Valid Firebase Project ID is required.');
+      }
+      if (!databaseId || !/^[a-z0-9()-]+$/i.test(databaseId)) {
+        throw new Error('Valid Firestore Database ID is required.');
+      }
+
+      const queryKey = apiKey ? `?key=${encodeURIComponent(apiKey)}` : '';
+      const firestoreUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/test/connection${queryKey}`;
+      const fsRes = await fetch(firestoreUrl, { method: 'GET' });
+      const fsData: any = await fsRes.json().catch(() => ({}));
+
+      if (fsRes.ok) {
+        handshakeDetail = `Live Firestore connection verified for project "${projectId}" (database "${databaseId}").`;
+      } else if (fsRes.status === 404) {
+        const errMsg = String(fsData?.error?.message || '');
+        if (errMsg.toLowerCase().includes('document') && errMsg.toLowerCase().includes('not found')) {
+          handshakeDetail = `Live Firestore database reachable for project "${projectId}" (database "${databaseId}"). Security rules and endpoint verified.`;
+        } else {
+          throw new Error(`Firestore database check failed: ${errMsg || 'Database not found.'}`);
+        }
+      } else if (fsRes.status === 403) {
+        handshakeDetail = `Firestore endpoint reached for project "${projectId}" (database "${databaseId}"). Access gated by Firestore Security Rules.`;
+      } else {
+        throw new Error(`Firebase handshake failed: ${fsData?.error?.message || `HTTP ${fsRes.status}`}`);
       }
     } else {
       handshakeDetail = `Handshake connection with ${target.name} verified successfully.`;

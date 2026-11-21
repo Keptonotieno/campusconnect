@@ -623,10 +623,13 @@ export class SQLiteStorage {
           lastVerifiedAt: new Date().toISOString(),
           details: 'Authoritative cloud database with granular RBAC security rules.',
           keys: {
-            projectId: process.env.VITE_FIREBASE_PROJECT_ID || '',
-            databaseId: process.env.VITE_FIREBASE_DATABASE_ID || '',
-            authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-            storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || ''
+            projectId: (process.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
+            databaseId: (process.env.VITE_FIREBASE_DATABASE_ID || '').trim(),
+            authDomain: (process.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
+            storageBucket: (process.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
+            appId: (process.env.VITE_FIREBASE_APP_ID || '').trim(),
+            messagingSenderId: (process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
+            apiKey: (process.env.VITE_FIREBASE_API_KEY || '').trim()
           }
         },
         {
@@ -1481,6 +1484,42 @@ export class SQLiteStorage {
         }
         if (webhookSec) {
           keys.webhookSecret = webhookSec;
+        }
+      }
+
+      if (r.id === 'firebase_firestore') {
+        let appletCfg: Record<string, string> = {};
+        try {
+          const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+          if (fs.existsSync(cfgPath)) {
+            appletCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) || {};
+          }
+        } catch {
+          appletCfg = {};
+        }
+
+        const envProjectId = (process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+        const envDatabaseId = (process.env.VITE_FIREBASE_DATABASE_ID || '').trim();
+        const envAuthDomain = (process.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim();
+        const envStorageBucket = (process.env.VITE_FIREBASE_STORAGE_BUCKET || '').trim();
+        const envAppId = (process.env.VITE_FIREBASE_APP_ID || '').trim();
+        const envMessagingSenderId = (process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim();
+        const envApiKey = (process.env.VITE_FIREBASE_API_KEY || '').trim();
+
+        keys.projectId = keys.projectId || envProjectId || (appletCfg.projectId || '').trim();
+        keys.databaseId = keys.databaseId || envDatabaseId || (appletCfg.firestoreDatabaseId || '').trim();
+        keys.authDomain = keys.authDomain || envAuthDomain || (appletCfg.authDomain || '').trim();
+        keys.storageBucket = keys.storageBucket || envStorageBucket || (appletCfg.storageBucket || '').trim();
+        keys.appId = keys.appId || envAppId || (appletCfg.appId || '').trim();
+        keys.messagingSenderId = keys.messagingSenderId || envMessagingSenderId || (appletCfg.messagingSenderId || '').trim();
+        keys.apiKey = keys.apiKey || envApiKey || (appletCfg.apiKey || '').trim();
+
+        if (keys.projectId && keys.databaseId) {
+          configured = true;
+          if (status === 'NOT_CONFIGURED') status = 'CONNECTED';
+        } else {
+          configured = false;
+          status = 'NOT_CONFIGURED';
         }
       }
 

@@ -3631,6 +3631,124 @@ export const AdminPortalPage: React.FC = () => {
                 );
               })()}
 
+              {/* CARD 3: FIREBASE FIRESTORE & AUTH */}
+              {(() => {
+                const firebaseInt = integrationsList.find(i => i.id === 'firebase_firestore') || {
+                  id: 'firebase_firestore',
+                  name: 'Firebase Firestore & Auth',
+                  category: 'Persistent Database & Identity',
+                  status: 'NOT_CONFIGURED',
+                  configured: false,
+                  lastVerifiedAt: null,
+                  details: 'Authoritative cloud database with granular RBAC security rules.',
+                  keys: {}
+                };
+                const isTesting = testingIntegrationId === 'firebase_firestore';
+
+                return (
+                  <div className={`p-6 rounded-3xl border flex flex-col justify-between space-y-5 transition-all lg:col-span-2 ${
+                    isDarkMode ? 'bg-[#131B2E] border-slate-800' : 'bg-white border-slate-200/90 shadow-2xs hover:shadow-md'
+                  }`}>
+                    <div className="space-y-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-2xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                            <Layers className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className={`text-base font-extrabold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                              Firebase Firestore &amp; Auth
+                            </h3>
+                            <div className="text-[11px] text-amber-500 font-semibold">
+                              Persistent Database &amp; Identity
+                            </div>
+                          </div>
+                        </div>
+
+                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                          firebaseInt.configured
+                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+                            : 'bg-amber-500/10 text-amber-600 dark:text-amber-500 border border-amber-500/20'
+                        }`}>
+                          {firebaseInt.configured ? 'CONNECTED' : 'NOT CONFIGURED'}
+                        </span>
+                      </div>
+
+                      <p className={`text-xs leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+                        Provides real-time university synchronization, Firestore database storage, and Firebase Auth identity backed by hardened <code className="font-mono text-[11px]">firestore.rules</code>.
+                      </p>
+
+                      <div className={`p-3.5 rounded-2xl border text-xs space-y-2 ${
+                        isDarkMode ? 'bg-[#0A0E1A] border-slate-800/90' : 'bg-slate-50 border-slate-200/80'
+                      }`}>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Configured Firebase Identifiers
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 font-mono text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Project ID:</span>
+                            <span className={firebaseInt.keys?.projectId ? 'text-amber-500 font-semibold truncate max-w-[220px]' : 'text-slate-400'}>
+                              {firebaseInt.keys?.projectId || 'Not Configured'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Database ID:</span>
+                            <span className={firebaseInt.keys?.databaseId ? 'text-emerald-500 font-semibold truncate max-w-[240px]' : 'text-slate-400'}>
+                              {firebaseInt.keys?.databaseId || 'Not Configured'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Auth Domain:</span>
+                            <span className={firebaseInt.keys?.authDomain ? (isDarkMode ? 'text-slate-300 truncate max-w-[220px]' : 'text-slate-700 truncate max-w-[220px]') : 'text-slate-400'}>
+                              {firebaseInt.keys?.authDomain || 'Not Configured'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Web API Key:</span>
+                            <span className={firebaseInt.keys?.apiKey ? 'text-emerald-500 font-semibold' : 'text-slate-400'}>
+                              {firebaseInt.keys?.apiKey ? '••••••••••••' : 'Configured via JSON'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className={`text-[11px] flex items-center justify-between ${
+                        isDarkMode ? 'text-slate-400' : 'text-slate-500'
+                      }`}>
+                        <span>Last Verified:</span>
+                        <span className="font-mono text-[10px]">
+                          {safeFormatDateTime(firebaseInt.lastVerifiedAt, 'Connected at boot')}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenConfigureIntegration(firebaseInt)}
+                        className="w-full py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-amber-600/20 transition-all"
+                      >
+                        <Key className="w-3.5 h-3.5" />
+                        <span>{firebaseInt.configured ? 'View / Update Firebase Config' : 'Configure Firebase Keys'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleTestIntegrationHandshake('firebase_firestore')}
+                        disabled={isTesting || !firebaseInt.configured}
+                        className={`w-full py-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                          isDarkMode ? 'bg-slate-900 border-slate-800 hover:bg-slate-800 text-slate-300' : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {isTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-500" />}
+                        <span>{firebaseInt.configured ? 'Test Firestore Connection' : 'Requires Config to Test'}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
             </div>
 
           </div>
@@ -4623,13 +4741,13 @@ export const AdminPortalPage: React.FC = () => {
                 <div className="space-y-3">
                   <div>
                     <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
-                      GCP / Firebase Project ID
+                      Firebase Project ID
                     </label>
                     <input
                       type="text"
                       value={integrationKeysForm['projectId'] || ''}
                       onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, projectId: e.target.value })}
-                      placeholder="campus-connect-prod"
+                      placeholder="gen-lang-client-0414859306"
                       className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
                         isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
                       }`}
@@ -4637,13 +4755,57 @@ export const AdminPortalPage: React.FC = () => {
                   </div>
                   <div>
                     <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
-                      Client Email
+                      Firestore Database ID
                     </label>
                     <input
-                      type="email"
-                      value={integrationKeysForm['clientEmail'] || ''}
-                      onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, clientEmail: e.target.value })}
-                      placeholder="firebase-adminsdk@..."
+                      type="text"
+                      value={integrationKeysForm['databaseId'] || ''}
+                      onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, databaseId: e.target.value })}
+                      placeholder="ai-studio-..."
+                      className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                        isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                      }`}
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                        Auth Domain
+                      </label>
+                      <input
+                        type="text"
+                        value={integrationKeysForm['authDomain'] || ''}
+                        onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, authDomain: e.target.value })}
+                        placeholder="project.firebaseapp.com"
+                        className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                          isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                        }`}
+                      />
+                    </div>
+                    <div>
+                      <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                        Storage Bucket
+                      </label>
+                      <input
+                        type="text"
+                        value={integrationKeysForm['storageBucket'] || ''}
+                        onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, storageBucket: e.target.value })}
+                        placeholder="project.firebasestorage.app"
+                        className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                          isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                        }`}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                      Web API Key
+                    </label>
+                    <input
+                      type="text"
+                      value={integrationKeysForm['apiKey'] || ''}
+                      onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, apiKey: e.target.value })}
+                      placeholder="AIza..."
                       className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
                         isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
                       }`}

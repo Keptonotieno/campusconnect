@@ -9,10 +9,21 @@ try {
   setLogLevel('error');
 } catch {}
 
-const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
+const resolvedFirebaseConfig = {
+  ...firebaseConfig,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId,
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain,
+  firestoreDatabaseId: import.meta.env.VITE_FIREBASE_DATABASE_ID || firebaseConfig.firestoreDatabaseId,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
+};
+
+const app = !getApps().length ? initializeApp(resolvedFirebaseConfig) : getApp();
 
 // CRITICAL: Must pass firestoreDatabaseId according to skill guidelines.
-export const db: Firestore = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db: Firestore = getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 
@@ -76,5 +87,9 @@ export async function testConnection(): Promise<void> {
       console.error('Please check your Firebase configuration.');
     }
   }
+}
+
+if (typeof window !== 'undefined') {
+  void testConnection();
 }
 
