@@ -86,9 +86,9 @@ class Database {
 
   // Bootstrap admin ONLY from explicit environment secrets (never hardcoded passwords)
   private ensureConfiguredAdminAccount() {
-    const envAdminEmail = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
-    const envAdminPass = (process.env.ADMIN_PASSWORD || '').trim();
-    if (!envAdminEmail || !envAdminPass) return;
+    const rawEmails = (process.env.ADMIN_EMAIL || process.env.admin_email || '').trim();
+    const envAdminPass = (process.env.ADMIN_PASSWORD || process.env.admin_password || '').trim();
+    if (!rawEmails || !envAdminPass) return;
 
     const strength = validatePasswordStrength(envAdminPass, true);
     if (!strength.valid) {
@@ -96,20 +96,27 @@ class Database {
       return;
     }
 
-    const existing = sqliteStorage.getAdminByEmail(envAdminEmail);
-    const { hash, salt } = hashPasswordScrypt(envAdminPass);
-    if (!existing) {
-      sqliteStorage.insertAdmin({
-        id: 'admin_env_' + crypto.randomBytes(6).toString('hex'),
-        email: envAdminEmail,
-        passwordHash: hash,
-        salt,
-        role: 'Admin',
-        createdAt: new Date().toISOString()
-      });
-    } else if (!verifyPasswordConstantTime(envAdminPass, existing.passwordHash, existing.salt).valid) {
-      sqliteStorage.updateAdminPassword(existing.id, hash, salt);
-      sqliteStorage.deleteAdminSessionsForAdmin(existing.id);
+    const emailList = rawEmails
+      .split(/[,;]/)
+      .map(e => e.trim().toLowerCase())
+      .filter(e => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+
+    for (const envAdminEmail of emailList) {
+      const existing = sqliteStorage.getAdminByEmail(envAdminEmail);
+      const { hash, salt } = hashPasswordScrypt(envAdminPass);
+      if (!existing) {
+        sqliteStorage.insertAdmin({
+          id: 'admin_env_' + crypto.randomBytes(6).toString('hex'),
+          email: envAdminEmail,
+          passwordHash: hash,
+          salt,
+          role: 'Admin',
+          createdAt: new Date().toISOString()
+        });
+      } else if (!verifyPasswordConstantTime(envAdminPass, existing.passwordHash, existing.salt).valid) {
+        sqliteStorage.updateAdminPassword(existing.id, hash, salt);
+        sqliteStorage.deleteAdminSessionsForAdmin(existing.id);
+      }
     }
   }
 

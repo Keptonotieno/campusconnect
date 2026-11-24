@@ -21,12 +21,6 @@ let cachedSigningKey: Buffer | null = null;
 export function getMasterKey(): Buffer {
   if (cachedMasterKey) return cachedMasterKey;
 
-  const envKey = (process.env.APP_ENCRYPTION_KEY || '').trim();
-  if (envKey.length >= 16) {
-    cachedMasterKey = crypto.createHash('sha256').update(`campusconnect:enc:v1:${envKey}`).digest();
-    return cachedMasterKey;
-  }
-
   try {
     if (fs.existsSync(MASTER_KEY_FILE)) {
       try {
@@ -58,11 +52,6 @@ export function getMasterKey(): Buffer {
 
 export function getSigningKey(): Buffer {
   if (cachedSigningKey) return cachedSigningKey;
-  const envSession = (process.env.SESSION_SECRET || '').trim();
-  if (envSession.length >= 16) {
-    cachedSigningKey = crypto.createHash('sha256').update(`campusconnect:hmac:v1:${envSession}`).digest();
-    return cachedSigningKey;
-  }
   cachedSigningKey = crypto.createHmac('sha256', getMasterKey()).update('campusconnect-hmac-subkey').digest();
   return cachedSigningKey;
 }
@@ -141,7 +130,6 @@ const COMPROMISED_PASSWORDS = new Set([
   'admin123456',
   'campusconnect',
   'campusconnect123',
-  'kepton@12romez',
   'letmein12345',
   'welcome12345'
 ]);
@@ -447,8 +435,7 @@ export function getNormalizedClientIp(req: Request): string {
   const remoteRaw = (req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '').trim();
   const remoteIp = net.isIP(remoteRaw) ? remoteRaw : '127.0.0.1';
 
-  const trustDisabled = process.env.TRUST_PROXY === 'false';
-  const trustProxy = !trustDisabled && (process.env.TRUST_PROXY === 'true' || isTrustedProxyIp(remoteIp));
+  const trustProxy = isTrustedProxyIp(remoteIp);
 
   if (trustProxy) {
     const xffHeader = req.headers['x-forwarded-for'];
