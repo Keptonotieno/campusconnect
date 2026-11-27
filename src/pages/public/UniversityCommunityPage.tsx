@@ -33,6 +33,7 @@ import { ACADEMIC_MAJORS } from '../../data/majors';
 import { generateWatermarkedDerivative } from '../../lib/watermark';
 import {
   FEATURED_POST_PRICE_USD,
+  fetchPaymentGatewayConfig,
   createStripePaymentIntent,
   processSubmissionPayment
 } from '../../lib/payment';
@@ -132,6 +133,29 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
   // Payment Execution State
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [completedPaymentRef, setCompletedPaymentRef] = useState('');
+  const [completedPaymentStatus, setCompletedPaymentStatus] = useState<'PAYMENT_CONFIRMED' | 'AWAITING_PAYMENT'>('PAYMENT_CONFIRMED');
+  const [stripeConfigured, setStripeConfigured] = useState<boolean | null>(null);
+  const [confirmDiscardDraft, setConfirmDiscardDraft] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchPaymentGatewayConfig()
+      .then((cfg) => {
+        if (active) setStripeConfigured(Boolean(cfg?.stripeConfigured));
+      })
+      .catch(() => {
+        if (active) setStripeConfigured(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!confirmDiscardDraft) return;
+    const timer = window.setTimeout(() => setConfirmDiscardDraft(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDiscardDraft]);
 
   // Primary brand colors for this specific university
   const primaryColor = university?.primaryColor || '#004B87';
@@ -389,32 +413,35 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
   // Requirement: "this option of my submission is only shown when one had sign in before and start procedure of posting the photo to the university he/she wanted to be featured on..."
   const showMySubmissions = Boolean(hasSignedInBefore && hasStartedProcedure);
 
-  // Discard draft function if the student wants to start fresh
+  // Discard draft function if the student wants to start fresh (inline two-click confirm)
   const discardDraft = () => {
-    if (window.confirm('Discard your in-progress submission and start a fresh one?')) {
-      setPhotos([]);
-      setInstagramHandle('');
-      setSnapchatHandle('');
-      setTiktokHandle('');
-      setSelectedMajor('');
-      setBioText('');
-      setClassYearInput('2031');
-      setSemesterInput('Fall 2026');
-      setBuilderStep(1);
-      setSavedDraftForCampus(null);
-      setShowDraftBanner(false);
-      try {
-        localStorage.removeItem(`campusconnect_draft_${university.slug}`);
-        const activeRaw = localStorage.getItem('campusconnect_active_draft');
-        if (activeRaw) {
-          const parsed = JSON.parse(activeRaw);
-          if (parsed?.universitySlug === university.slug) {
-            localStorage.removeItem('campusconnect_active_draft');
-          }
-        }
-      } catch {}
-      addToast('Draft Discarded', 'You can now start a fresh submission from step 1.', 'info');
+    if (!confirmDiscardDraft) {
+      setConfirmDiscardDraft(true);
+      return;
     }
+    setConfirmDiscardDraft(false);
+    setPhotos([]);
+    setInstagramHandle('');
+    setSnapchatHandle('');
+    setTiktokHandle('');
+    setSelectedMajor('');
+    setBioText('');
+    setClassYearInput('2031');
+    setSemesterInput('Fall 2026');
+    setBuilderStep(1);
+    setSavedDraftForCampus(null);
+    setShowDraftBanner(false);
+    try {
+      localStorage.removeItem(`campusconnect_draft_${university.slug}`);
+      const activeRaw = localStorage.getItem('campusconnect_active_draft');
+      if (activeRaw) {
+        const parsed = JSON.parse(activeRaw);
+        if (parsed?.universitySlug === university.slug) {
+          localStorage.removeItem('campusconnect_active_draft');
+        }
+      }
+    } catch {}
+    addToast('Draft Discarded', 'You can now start a fresh submission from step 1.', 'info');
   };
 
   // Enter builder workflow
@@ -574,23 +601,26 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
       return;
     }
 
-    // Validate UI formatting only; never transmit raw card PAN/CVC to application backend
-    const cleanCard = cardNumber.replace(/\D/g, '');
-    if (cleanCard.length < 15 || cleanCard.length > 16) {
-      addToast('Invalid Card Number', 'Please enter a valid 15 or 16-digit card number.', 'error');
-      return;
-    }
+    const isStripeLive = stripeConfigured !== false;
+    if (isStripeLive) {
+      // Validate UI formatting only; never transmit raw card PAN/CVC to application backend
+      const cleanCard = cardNumber.replace(/\D/g, '');
+      if (cleanCard.length < 15 || cleanCard.length > 16) {
+        addToast('Invalid Card Number', 'Please enter a valid 15 or 16-digit card number.', 'error');
+        return;
+      }
 
-    const expiryMatch = cardExpiry.trim().match(/^(0[1-9]|1[0-2])\/([0-9]{2})$/);
-    if (!expiryMatch) {
-      addToast('Invalid Expiration Date', 'Please enter expiration date as MM/YY.', 'error');
-      return;
-    }
+      const expiryMatch = cardExpiry.trim().match(/^(0[1-9]|1[0-2])\/([0-9]{2})$/);
+      if (!expiryMatch) {
+        addToast('Invalid Expiration Date', 'Please enter expiration date as MM/YY.', 'error');
+        return;
+      }
 
-    const cleanCvc = cardCvc.replace(/\D/g, '');
-    if (cleanCvc.length < 3 || cleanCvc.length > 4) {
-      addToast('Invalid CVC', 'Please enter a 3 or 4-digit security code.', 'error');
-      return;
+      const cleanCvc = cardCvc.replace(/\D/g, '');
+      if (cleanCvc.length < 3 || cleanCvc.length > 4) {
+        addToast('Invalid CVC', 'Please enter a 3 or 4-digit security code.', 'error');
+        return;
+      }
     }
 
     setIsProcessingPayment(true);
@@ -656,6 +686,20 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
       const savedSub: FeaturedSubmission = subData.submission;
       addSubmission(savedSub);
 
+      if (!isStripeLive) {
+        setCompletedPaymentRef('');
+        setCompletedPaymentStatus('AWAITING_PAYMENT');
+        setBuilderStep('SUCCESS');
+        setSavedDraftForCampus(null);
+        setShowDraftBanner(false);
+        try {
+          localStorage.removeItem(`campusconnect_draft_${university.slug}`);
+          localStorage.removeItem('campusconnect_active_draft');
+        } catch {}
+        addToast('Submission Saved', 'Your watermarked post is saved as Awaiting Payment until Stripe live checkout is activated on hosting.', 'success');
+        return;
+      }
+
       // 4. Initialize Stripe PaymentIntent on server & verify settlement
       const intentRes = await createStripePaymentIntent(savedSub.id, `pi_req_${savedSub.id}`);
       const verification = await processSubmissionPayment({
@@ -676,6 +720,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
       addSubmission(confirmedSub);
 
       setCompletedPaymentRef(verification.paymentRecord.providerTransactionReference);
+      setCompletedPaymentStatus('PAYMENT_CONFIRMED');
       setBuilderStep('SUCCESS');
       setSavedDraftForCampus(null);
       setShowDraftBanner(false);
@@ -857,11 +902,15 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
               <button
                 type="button"
                 onClick={discardDraft}
-                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 text-slate-500 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 text-xs font-semibold transition-colors cursor-pointer"
+                className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                  confirmDiscardDraft
+                    ? 'border-rose-300 bg-rose-50 text-rose-700'
+                    : 'border-slate-200 text-slate-500 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50'
+                }`}
                 title="Discard draft and start fresh"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>Start Clean</span>
+                <span>{confirmDiscardDraft ? 'Click again to discard' : 'Start Clean'}</span>
               </button>
             )}
 
@@ -1735,96 +1784,112 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                     </div>
                   </div>
 
+                  {stripeConfigured === false && (
+                    <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">Stripe Live Checkout Pending Hosting Configuration</div>
+                        <p className="text-[11px] text-amber-800 mt-0.5 leading-relaxed">
+                          Card charges are paused until Stripe API keys are connected on the live hosting environment. You can save your watermarked submission now as <strong>Awaiting Payment</strong> and complete the $6.00 checkout later.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   <form onSubmit={handleStripePayment} className="space-y-4">
                     
-                    {/* Cardholder name */}
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                        Cardholder Full Name
-                      </label>
-                      <input 
-                        type="text"
-                        required
-                        value={cardName}
-                        onChange={(e) => setCardName(e.target.value)}
-                        placeholder="First and Last Name"
-                        className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-medium"
-                      />
-                    </div>
+                    {stripeConfigured !== false && (
+                      <>
+                        {/* Cardholder name */}
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                            Cardholder Full Name
+                          </label>
+                          <input 
+                            type="text"
+                            required
+                            value={cardName}
+                            onChange={(e) => setCardName(e.target.value)}
+                            placeholder="First and Last Name"
+                            className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-medium"
+                          />
+                        </div>
 
-                    {/* Card number */}
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                        Card Number
-                      </label>
-                      <div className="relative">
-                        <input 
-                          type="text"
-                          required
-                          maxLength={19}
-                          value={cardNumber}
-                          onChange={(e) => {
-                            const v = e.target.value.replace(/\D/g, '').replace(/(.{4})/g, '$1 ').trim();
-                            setCardNumber(v);
-                          }}
-                          placeholder="4242 •••• •••• 4242"
-                          className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl pl-4 pr-11 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono tracking-wider font-medium"
-                        />
-                        <CreditCard className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      </div>
-                    </div>
+                        {/* Card number */}
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                            Card Number
+                          </label>
+                          <div className="relative">
+                            <input 
+                              type="text"
+                              required
+                              maxLength={19}
+                              value={cardNumber}
+                              onChange={(e) => {
+                                const v = e.target.value.replace(/\D/g, '').replace(/(.{4})/g, '$1 ').trim();
+                                setCardNumber(v);
+                              }}
+                              placeholder="4242 •••• •••• 4242"
+                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl pl-4 pr-11 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono tracking-wider font-medium"
+                            />
+                            <CreditCard className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          </div>
+                        </div>
 
-                    {/* Expiry, CVC, ZIP */}
-                    <div className="grid grid-cols-3 gap-3">
-                      <div>
-                        <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                          Expires
-                        </label>
-                        <input 
-                          type="text"
-                          required
-                          maxLength={5}
-                          value={cardExpiry}
-                          onChange={(e) => {
-                            let v = e.target.value.replace(/\D/g, '');
-                            if (v.length > 2) v = v.substring(0, 2) + '/' + v.substring(2, 4);
-                            setCardExpiry(v);
-                          }}
-                          placeholder="MM/YY"
-                          className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center font-medium"
-                        />
-                      </div>
+                        {/* Expiry, CVC, ZIP */}
+                        <div className="grid grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                              Expires
+                            </label>
+                            <input 
+                              type="text"
+                              required
+                              maxLength={5}
+                              value={cardExpiry}
+                              onChange={(e) => {
+                                let v = e.target.value.replace(/\D/g, '');
+                                if (v.length > 2) v = v.substring(0, 2) + '/' + v.substring(2, 4);
+                                setCardExpiry(v);
+                              }}
+                              placeholder="MM/YY"
+                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center font-medium"
+                            />
+                          </div>
 
-                      <div>
-                        <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                          CVC / CVV
-                        </label>
-                        <input 
-                          type="password"
-                          required
-                          maxLength={4}
-                          value={cardCvc}
-                          onChange={(e) => setCardCvc(e.target.value.replace(/\D/g, ''))}
-                          placeholder="•••"
-                          className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center tracking-widest font-medium"
-                        />
-                      </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                              CVC / CVV
+                            </label>
+                            <input 
+                              type="password"
+                              required
+                              maxLength={4}
+                              value={cardCvc}
+                              onChange={(e) => setCardCvc(e.target.value.replace(/\D/g, ''))}
+                              placeholder="•••"
+                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center tracking-widest font-medium"
+                            />
+                          </div>
 
-                      <div>
-                        <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                          ZIP / Postal
-                        </label>
-                        <input 
-                          type="text"
-                          required
-                          maxLength={10}
-                          value={cardZip}
-                          onChange={(e) => setCardZip(e.target.value)}
-                          placeholder="41017"
-                          className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center font-medium"
-                        />
-                      </div>
-                    </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
+                              ZIP / Postal
+                            </label>
+                            <input 
+                              type="text"
+                              required
+                              maxLength={10}
+                              value={cardZip}
+                              onChange={(e) => setCardZip(e.target.value)}
+                              placeholder="41017"
+                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center font-medium"
+                            />
+                          </div>
+                        </div>
+                      </>
+                    )}
 
                     {/* Legal Consent Checkboxes Container */}
                     <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-2.5 text-[11px]">
@@ -1881,12 +1946,12 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                         {isProcessingPayment ? (
                           <>
                             <div className="w-4 h-4 border-2 border-white border-t-transparent animate-spin rounded-full" />
-                            <span>Authorizing $6.00 USD via Stripe...</span>
+                            <span>{stripeConfigured === false ? 'Saving Submission...' : 'Authorizing $6.00 USD via Stripe...'}</span>
                           </>
                         ) : (
                           <>
                             <Lock className="w-4 h-4" />
-                            <span>Pay $6.00 USD via Stripe & Submit Post</span>
+                            <span>{stripeConfigured === false ? 'Save Submission (Awaiting Payment)' : 'Pay $6.00 USD via Stripe & Submit Post'}</span>
                             <ArrowRight className="w-3.5 h-3.5" />
                           </>
                         )}
@@ -1937,14 +2002,22 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
               </div>
 
               <div className="space-y-2">
-                <span className="px-3.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200">
-                  Payment Confirmed • $6.00 USD via Stripe
-                </span>
+                {completedPaymentStatus === 'PAYMENT_CONFIRMED' ? (
+                  <span className="px-3.5 py-1 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold border border-emerald-200">
+                    Payment Confirmed • $6.00 USD via Stripe
+                  </span>
+                ) : (
+                  <span className="px-3.5 py-1 rounded-full bg-amber-50 text-amber-800 text-xs font-bold border border-amber-200">
+                    Awaiting Payment • Complete $6.00 Checkout Once Stripe Is Live
+                  </span>
+                )}
                 <h2 className="text-2xl sm:text-3xl font-black text-slate-950 tracking-tight">
-                  Photo Submission Received!
+                  {completedPaymentStatus === 'PAYMENT_CONFIRMED' ? 'Photo Submission Received!' : 'Submission Saved!'}
                 </h2>
                 <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-                  Your introduction for <strong>{university.name}</strong> ({university.instagramHandle}) is now queued for official administrator review.
+                  {completedPaymentStatus === 'PAYMENT_CONFIRMED'
+                    ? <>Your introduction for <strong>{university.name}</strong> ({university.instagramHandle}) is now queued for official administrator review.</>
+                    : <>Your watermarked post for <strong>{university.name}</strong> ({university.instagramHandle}) is saved in your Student Dashboard. Checkout activates once Stripe keys are configured on hosting.</>}
                 </p>
                 {completedPaymentRef && (
                   <div className="text-[11px] font-mono text-slate-400">
@@ -1961,12 +2034,23 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
                     <span>1. Photos Uploaded & Watermark Derivative Created</span>
                   </div>
-                  <div className="flex items-center gap-2 text-emerald-600 font-bold">
-                    <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>2. Stripe Payment Confirmed ($6.00 USD)</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-blue-600 font-bold">
-                    <div className="w-4 h-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin shrink-0" />
+                  {completedPaymentStatus === 'PAYMENT_CONFIRMED' ? (
+                    <div className="flex items-center gap-2 text-emerald-600 font-bold">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>2. Stripe Payment Confirmed ($6.00 USD)</span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 text-amber-700 font-bold">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>2. Awaiting Stripe Payment ($6.00 USD on Hosting Launch)</span>
+                    </div>
+                  )}
+                  <div className={`flex items-center gap-2 ${completedPaymentStatus === 'PAYMENT_CONFIRMED' ? 'text-blue-600 font-bold' : 'text-slate-400'}`}>
+                    {completedPaymentStatus === 'PAYMENT_CONFIRMED' ? (
+                      <div className="w-4 h-4 rounded-full border-2 border-blue-600 border-t-transparent animate-spin shrink-0" />
+                    ) : (
+                      <div className="w-4 h-4 rounded-full border border-slate-300 shrink-0" />
+                    )}
                     <span>3. Under Administrator Review & Quality Verification</span>
                   </div>
                   <div className="flex items-center gap-2 text-slate-400">
@@ -2295,10 +2379,12 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                     <button
                       type="button"
                       onClick={discardDraft}
-                      className="px-2.5 py-2 text-xs text-slate-400 hover:text-rose-600 font-semibold cursor-pointer"
+                      className={`px-2.5 py-2 text-xs font-semibold cursor-pointer ${
+                        confirmDiscardDraft ? 'text-rose-600 bg-rose-50 rounded-lg' : 'text-slate-400 hover:text-rose-600'
+                      }`}
                       title="Discard this draft and start a fresh submission"
                     >
-                      Discard
+                      {confirmDiscardDraft ? 'Confirm Discard' : 'Discard'}
                     </button>
                   </div>
                 </div>
@@ -3138,7 +3224,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {universities
-            .filter(u => u.slug !== university.slug)
+            .filter(u => Boolean(u && u.slug !== university?.slug))
             .slice(0, 6)
             .map(otherUni => (
               <button

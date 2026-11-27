@@ -860,11 +860,22 @@ export const StudentDashboardPage: React.FC = () => {
                 })
                 .map(sub => {
                   const img = sub.watermarkedImagePath || sub.originalImagePath || (sub.photos && sub.photos[0]?.previewUrl) || '';
+                  const isAwaitingPayment = sub.paymentStatus === 'AWAITING_PAYMENT' || sub.paymentStatus === 'DRAFT';
                   const isPublished = sub.publishingStatus === 'PUBLISHED';
                   const isApproved = sub.moderationStatus === 'APPROVED';
                   const isRejected = sub.moderationStatus === 'REJECTED';
-                  const statusLabel = isPublished ? 'Published' : isApproved ? 'Approved' : isRejected ? 'Needs revision' : 'In review';
-                  const badgeClass = isPublished
+                  const statusLabel = isAwaitingPayment
+                    ? 'Awaiting payment'
+                    : isPublished
+                    ? 'Published'
+                    : isApproved
+                    ? 'Approved'
+                    : isRejected
+                    ? 'Needs revision'
+                    : 'In review';
+                  const badgeClass = isAwaitingPayment
+                    ? 'bg-slate-100 text-slate-700 border-slate-200'
+                    : isPublished
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                     : isApproved
                     ? 'bg-blue-50 text-blue-700 border-blue-200'

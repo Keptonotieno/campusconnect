@@ -96,10 +96,8 @@ class Database {
       return;
     }
 
-    const emailList = rawEmails
-      .split(/[,;]/)
-      .map(e => e.trim().toLowerCase())
-      .filter(e => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
+    const matchedEmails = rawEmails.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+    const emailList = Array.from(new Set(matchedEmails.map(e => e.trim().toLowerCase())));
 
     for (const envAdminEmail of emailList) {
       const existing = sqliteStorage.getAdminByEmail(envAdminEmail);

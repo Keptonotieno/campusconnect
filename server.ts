@@ -59,16 +59,13 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
-  const isAdminPath = req.path.startsWith('/admin') || req.path.startsWith('/api/admin');
   res.setHeader(
     'Content-Security-Policy',
     [
       "default-src 'self'",
       "base-uri 'self'",
       "object-src 'none'",
-      isAdminPath
-        ? "frame-ancestors 'self' https://aistudio.google.com"
-        : "frame-ancestors 'self' https://aistudio.google.com https://*.google.com",
+      "frame-ancestors 'self' https://aistudio.google.com https://*.google.com",
       "frame-src 'self' https://js.stripe.com https://hooks.stripe.com https://*.firebaseapp.com https://accounts.google.com",
       "worker-src 'self' blob:",
       "img-src 'self' data: blob: https:",

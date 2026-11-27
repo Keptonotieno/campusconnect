@@ -137,6 +137,7 @@ export const AdminPortalPage: React.FC = () => {
   const [integrationKeysForm, setIntegrationKeysForm] = useState<Record<string, string>>({});
   const [savingIntegration, setSavingIntegration] = useState(false);
   const [testingIntegrationId, setTestingIntegrationId] = useState<string | null>(null);
+  const [confirmClearIntegrationId, setConfirmClearIntegrationId] = useState<string | null>(null);
 
   // University Instagram Publishing Modal State
   const [publishModalSub, setPublishModalSub] = useState<FeaturedSubmission | null>(null);
@@ -151,6 +152,7 @@ export const AdminPortalPage: React.FC = () => {
   const [igUniId, setIgUniId] = useState('');
   const [connectingIg, setConnectingIg] = useState(false);
   const [refreshingIgId, setRefreshingIgId] = useState<string | null>(null);
+  const [confirmDisconnectIgId, setConfirmDisconnectIgId] = useState<string | null>(null);
 
   // Active Dashboard Tab
   const [activeTab, setActiveTab] = useState<
@@ -516,7 +518,8 @@ export const AdminPortalPage: React.FC = () => {
       }
       if (subsData?.submissions && Array.isArray(subsData.submissions)) {
         subsData.submissions.forEach((s: any) => {
-          const key = (s.studentUid || s.studentEmail || s.id).toLowerCase();
+          if (!s || (!s.studentUid && !s.studentEmail && !s.id)) return;
+          const key = String(s.studentUid || s.studentEmail || s.id).toLowerCase();
           if (!studentMap.has(key)) {
             studentMap.set(key, {
               id: s.studentUid || `stu_${s.id}`,
@@ -593,7 +596,11 @@ export const AdminPortalPage: React.FC = () => {
   };
 
   const handleClearIntegrationKeys = async (id: string) => {
-    if (!window.confirm('Clear all API credentials for this integration? Its status will return to NOT CONFIGURED.')) return;
+    if (confirmClearIntegrationId !== id) {
+      setConfirmClearIntegrationId(id);
+      return;
+    }
+    setConfirmClearIntegrationId(null);
     setSavingIntegration(true);
     try {
       const emptyKeys: Record<string, string> = {};
@@ -1110,7 +1117,11 @@ export const AdminPortalPage: React.FC = () => {
 
   // Disconnect Instagram Account
   const handleDisconnectAccount = async (id: string, username: string) => {
-    if (!window.confirm(`Disconnect @${username}? Syncing will pause until reconnected.`)) return;
+    if (confirmDisconnectIgId !== id) {
+      setConfirmDisconnectIgId(id);
+      return;
+    }
+    setConfirmDisconnectIgId(null);
     try {
       await disconnectAdminInstagram(id);
       addToast('Account Disconnected', `@${username} disconnected.`, 'info');
@@ -1140,7 +1151,7 @@ export const AdminPortalPage: React.FC = () => {
   }, [activeSubmissionsList, submissionFilter, selectedAdminUniFilter]);
 
   const filteredPayments = useMemo(() => {
-    const list = Array.isArray(payments) ? payments : [];
+    const list = (Array.isArray(payments) ? payments : []).filter(Boolean);
     if (selectedAdminUniFilter === 'ALL') return list;
     return list.filter(p => p.universityId === selectedAdminUniFilter || (p as any).universitySlug === selectedAdminUniFilter);
   }, [payments, selectedAdminUniFilter]);
@@ -1732,7 +1743,7 @@ export const AdminPortalPage: React.FC = () => {
             <option value="OVERVIEW">📊 Admin Overview</option>
             <option value="CAMPUSES">🏛️ Campus Management ({(campuses || []).length})</option>
             <option value="STUDENTS">🎓 Student Directory ({(registeredStudents || []).length})</option>
-            <option value="INTEGRATIONS">🔑 Integrations & API Keys ({(integrationsList || []).filter(i => i?.configured).length}/{(integrationsList || []).length || 2})</option>
+            <option value="INTEGRATIONS">🔑 Integrations & API Keys ({(integrationsList || []).filter(i => i?.configured).length}/{(integrationsList || []).length || 3})</option>
             <option value="INSTAGRAM">📸 Instagram Accounts ({(instagramAccounts || []).length})</option>
             <option value="PAYMENTS">💳 Payment Transactions ({(payments || []).length})</option>
             <option value="EMAIL">✉️ Email Infrastructure & Templates</option>
@@ -1784,7 +1795,7 @@ export const AdminPortalPage: React.FC = () => {
             { id: 'OVERVIEW', label: 'Admin Overview', icon: Layers },
             { id: 'CAMPUSES', label: 'Campus Management', icon: Building2, count: (campuses || []).length },
             { id: 'STUDENTS', label: 'Student Directory', icon: GraduationCap, count: (registeredStudents || []).length },
-            { id: 'INTEGRATIONS', label: 'Integrations & API Keys', icon: Key, count: `${(integrationsList || []).filter(i => i?.configured).length}/${(integrationsList || []).length || 2}` },
+            { id: 'INTEGRATIONS', label: 'Integrations & API Keys', icon: Key, count: `${(integrationsList || []).filter(i => i?.configured).length}/${(integrationsList || []).length || 3}` },
             { id: 'INSTAGRAM', label: 'Instagram Accounts', icon: Instagram, count: (instagramAccounts || []).length },
             { id: 'PAYMENTS', label: 'Payment Transactions', icon: CreditCard, count: (payments || []).length },
             { id: 'EMAIL', label: 'Email Infrastructure & Templates', icon: Mail },
@@ -3072,13 +3083,32 @@ export const AdminPortalPage: React.FC = () => {
                           <span>{acc.status === 'CONNECTED' ? 'Refresh Sync' : 'Reconnect'}</span>
                         </button>
                         {acc.status === 'CONNECTED' && (
-                          <button
-                            type="button"
-                            onClick={() => handleDisconnectAccount(acc.id, acc.username)}
-                            className="text-rose-500 hover:text-rose-600 dark:text-rose-400 font-semibold cursor-pointer"
-                          >
-                            Disconnect
-                          </button>
+                          confirmDisconnectIgId === acc.id ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleDisconnectAccount(acc.id, acc.username)}
+                                className="px-2 py-0.5 rounded-md bg-rose-600 text-white font-bold text-[11px] cursor-pointer hover:bg-rose-500"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDisconnectIgId(null)}
+                                className="text-slate-400 hover:text-slate-600 font-semibold text-[11px] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleDisconnectAccount(acc.id, acc.username)}
+                              className="text-rose-500 hover:text-rose-600 dark:text-rose-400 font-semibold cursor-pointer"
+                            >
+                              Disconnect
+                            </button>
+                          )
                         )}
                       </div>
                     </div>
@@ -3289,8 +3319,8 @@ export const AdminPortalPage: React.FC = () => {
 
             {/* Environment Health Summary Banner */}
             {(() => {
-              const configuredCount = integrationsList.filter(i => i.configured).length;
-              const totalCount = integrationsList.length || 2;
+              const configuredCount = integrationsList.filter(i => i?.configured).length;
+              const totalCount = integrationsList.length || 3;
               const allConfigured = configuredCount >= totalCount && totalCount > 0;
 
               return (
@@ -3324,7 +3354,7 @@ export const AdminPortalPage: React.FC = () => {
                       }`}>
                         {allConfigured
                           ? 'Stripe checkouts and transactional email gateways are fully authorized.'
-                          : 'Features requiring unconfigured external integrations are strictly locked until credentials are entered below.'}
+                          : 'External Stripe & email keys remain deferred until hosting setup. Add provider credentials below or via hosting environment variables when deploying.'}
                       </div>
                     </div>
                   </div>
@@ -4818,20 +4848,43 @@ export const AdminPortalPage: React.FC = () => {
                 isDarkMode ? 'border-slate-800' : 'border-slate-100'
               }`}>
                 {editingIntegration.configured && (
-                  <button
-                    type="button"
-                    onClick={() => handleClearIntegrationKeys(editingIntegration.id)}
-                    disabled={savingIntegration}
-                    className="px-3.5 py-2 rounded-xl text-xs font-semibold text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 border border-rose-500/20 cursor-pointer disabled:opacity-50 transition-colors"
-                  >
-                    Clear Credentials
-                  </button>
+                  confirmClearIntegrationId === editingIntegration.id ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleClearIntegrationKeys(editingIntegration.id)}
+                        disabled={savingIntegration}
+                        className="px-3.5 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white cursor-pointer disabled:opacity-50 transition-colors"
+                      >
+                        Confirm Clear Keys
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearIntegrationId(null)}
+                        className="px-2.5 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        Keep
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleClearIntegrationKeys(editingIntegration.id)}
+                      disabled={savingIntegration}
+                      className="px-3.5 py-2 rounded-xl text-xs font-semibold text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 border border-rose-500/20 cursor-pointer disabled:opacity-50 transition-colors"
+                    >
+                      Clear Credentials
+                    </button>
+                  )
                 )}
                 
                 <div className="flex items-center gap-2 ml-auto">
                   <button
                     type="button"
-                    onClick={() => setEditingIntegration(null)}
+                    onClick={() => {
+                      setConfirmClearIntegrationId(null);
+                      setEditingIntegration(null);
+                    }}
                     className={`px-4 py-2.5 rounded-xl cursor-pointer text-xs font-semibold ${
                       isDarkMode ? 'text-slate-400 hover:text-white hover:bg-slate-800' : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
                     }`}
