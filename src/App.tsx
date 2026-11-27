@@ -137,6 +137,11 @@ const AppContent: React.FC = () => {
       return null;
     }
 
+    // Ignore static asset / metadata paths like /favicon.ico, /robots.txt, /manifest.json
+    if (/\.[a-z0-9]{1,8}$/i.test(firstSegment)) {
+      return null;
+    }
+
     return sanitizeSlug(firstSegment);
   })();
 
@@ -478,8 +483,10 @@ const AppContent: React.FC = () => {
 
 export default function App() {
   return (
-    <AppProvider>
-      <AppContent />
-    </AppProvider>
+    <ErrorBoundary fallbackTitle="CampusConnect Recovery">
+      <AppProvider>
+        <AppContent />
+      </AppProvider>
+    </ErrorBoundary>
   );
 }

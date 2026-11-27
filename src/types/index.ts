@@ -174,10 +174,24 @@ export type ActivityLogItem = AuditLogItem;
 export interface NotificationItem {
   id: string;
   recipientUid: string;
-  type: 'SUBMISSION_STATUS' | 'PAYMENT_CONFIRMED' | 'POST_PUBLISHED' | 'ACTION_REQUIRED' | 'SYSTEM';
+  accountId?: string;
+  type:
+    | 'SUBMISSION_STATUS'
+    | 'PAYMENT_CONFIRMED'
+    | 'POST_PUBLISHED'
+    | 'ACTION_REQUIRED'
+    | 'SYSTEM'
+    | 'COMMENT'
+    | 'MESSAGE'
+    | 'NEW_COMMENT'
+    | 'MENTION'
+    | 'NEW_MESSAGE'
+    | 'PUBLISH_FAILED'
+    | 'ACCOUNT_STATUS';
   title: string;
   message: string;
   relatedSubmissionId?: string;
+  relatedId?: string;
   link?: string;
   read: boolean;
   createdAt: string;
@@ -196,81 +210,184 @@ export interface BusinessAccount {
 
 export interface InstagramAccount {
   id: string;
+  ownerUid?: string;
   businessId: string;
+  igUserId?: string;
+  pageId?: string;
   username: string;
   displayName: string;
   profilePictureUrl: string;
   accountType: 'BUSINESS' | 'CREATOR';
-  followersCount: number;
-  followingCount: number;
-  mediaCount: number;
-  reach28d: number;
-  impressions28d: number;
-  interactions28d: number;
-  status: 'CONNECTED' | 'EXPIRING_SOON' | 'DISCONNECTED';
+  followersCount: number | null;
+  followingCount: number | null;
+  mediaCount: number | null;
+  reach28d: number | null;
+  impressions28d: number | null;
+  interactions28d: number | null;
+  status: 'CONNECTED' | 'EXPIRING_SOON' | 'EXPIRED' | 'DISCONNECTED';
+  authMode?: 'META_OAUTH' | 'NOT_AUTHENTICATED';
   connectedAt: string;
   tokenExpiresAt: string;
+  lastSyncedAt?: string;
+  syncError?: string;
   permissions: string[];
+  universityId?: string;
+  universityName?: string;
+}
+
+export interface CommentReply {
+  id: string;
+  authorUsername: string;
+  fromAccount?: string;
+  text: string;
+  timestamp: string;
+  createdAt?: string;
 }
 
 export interface Comment {
   id: string;
+  igCommentId?: string;
+  igMediaId?: string;
   postId: string;
+  postPermalink?: string;
   postThumbnail: string;
   accountId: string;
+  ownerUid?: string;
   fromUsername: string;
   fromUserAvatar?: string;
   text: string;
-  createdAt: string;
-  status: 'UNANSWERED' | 'REPLIED' | 'HIDDEN' | 'FLAGGED';
-  replies?: Array<{ id: string; fromAccount: string; text: string; createdAt: string }>;
+  timestamp: string;
+  createdAt?: string;
+  updatedAt?: string;
+  status: 'UNREPLIED' | 'UNANSWERED' | 'REPLIED' | 'HIDDEN' | 'FLAGGED';
+  replies: CommentReply[];
+}
+
+export interface DirectMessageAttachment {
+  type: 'image' | 'video' | 'file';
+  url: string;
 }
 
 export interface DirectMessage {
   id: string;
-  conversationId: string;
+  conversationId?: string;
+  igMessageId?: string;
   sender: 'CUSTOMER' | 'BUSINESS';
   text: string;
-  createdAt: string;
+  timestamp: string;
+  createdAt?: string;
   read: boolean;
-  attachments?: string[];
+  status?: 'SENT' | 'DELIVERED' | 'FAILED';
+  errorMessage?: string;
+  attachments?: DirectMessageAttachment[];
 }
 
 export interface Conversation {
   id: string;
   accountId: string;
+  ownerUid?: string;
+  igThreadId?: string;
+  recipientIgId?: string;
   customerUsername: string;
-  customerDisplayName: string;
+  customerDisplayName?: string;
   customerAvatar: string;
   customerBio?: string;
   followersCount?: number;
   isVerified?: boolean;
   lastMessage: string;
-  lastMessageTime: string;
+  lastMessageAt: string;
+  lastMessageTime?: string;
+  lastCustomerMessageAt?: string;
   unreadCount: number;
   isImportant?: boolean;
   isArchived?: boolean;
   messages: DirectMessage[];
 }
 
+export interface InstagramPostMetrics {
+  likes?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  saves?: number | null;
+  reach?: number | null;
+  impressions?: number | null;
+  engagementRate?: number | null;
+}
+
 export interface InstagramPost {
   id: string;
+  ownerUid?: string;
   accountId: string;
   accountUsername: string;
-  mediaType: 'IMAGE' | 'VIDEO' | 'CAROUSEL';
+  igMediaId?: string;
+  igPermalink?: string;
+  mediaType: 'IMAGE' | 'VIDEO' | 'CAROUSEL' | 'REELS' | 'STORY';
   mediaUrls: string[];
   caption: string;
-  status: 'PUBLISHED' | 'SCHEDULED' | 'DRAFT' | 'FAILED';
+  hashtags?: string;
+  status: 'PUBLISHED' | 'SCHEDULED' | 'PUBLISHING' | 'DRAFT' | 'FAILED';
   publishedAt?: string;
   scheduledFor?: string;
-  likesCount: number;
-  commentsCount: number;
-  sharesCount: number;
-  savesCount: number;
-  reach: number;
-  impressions: number;
-  engagementRate: number;
+  retryCount?: number;
+  nextRetryAt?: string;
+  idempotencyKey?: string;
+  metrics?: InstagramPostMetrics;
+  likesCount?: number | null;
+  commentsCount?: number | null;
+  sharesCount?: number | null;
+  savesCount?: number | null;
+  reach?: number | null;
+  impressions?: number | null;
+  engagementRate?: number | null;
   failureReason?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface InsightsSnapshotPoint {
+  date: string;
+  accountId?: string;
+  followersCount: number | null;
+  reach: number | null;
+  impressions: number | null;
+  profileViews: number | null;
+  accountsEngaged: number | null;
+  interactions: number | null;
+  hourlyActivity?: number[];
+}
+
+export interface InsightsSummary {
+  accountId: string;
+  range: '7D' | '14D' | '28D' | '90D';
+  hasApiData: boolean;
+  unavailableReason?: string;
+  lastSyncedAt?: string;
+  followersCount: number | null;
+  reach: number | null;
+  impressions: number | null;
+  profileViews: number | null;
+  accountsEngaged: number | null;
+  interactions: number | null;
+  engagementRate: number | null;
+  dailySeries: InsightsSnapshotPoint[];
+  hourlyActivity: Array<{ hour: string; value: number }> | null;
+  postBreakdown: {
+    totalPosts: number;
+    publishedPosts: number;
+    scheduledPosts: number;
+    draftPosts: number;
+    failedPosts: number;
+    imageCount: number;
+    videoCount: number;
+    carouselCount: number;
+  };
+}
+
+export interface UserPreferences {
+  userId?: string;
+  accountAlerts: boolean;
+  publishingAlerts: boolean;
+  updatedAt?: string;
 }
 
 export interface MediaAsset {

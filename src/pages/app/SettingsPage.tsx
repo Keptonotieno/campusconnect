@@ -1,11 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { User, Lock, Bell, Trash2 } from 'lucide-react';
+import { User, Lock, Bell, Trash2, AlertTriangle } from 'lucide-react';
 
 export const SettingsPage: React.FC = () => {
-  const { business, currentUser, updateBusiness, updateUserProfile, addToast } = useApp();
+  const {
+    business,
+    currentUser,
+    updateBusiness,
+    updateUserProfile,
+    preferences,
+    savePreferences,
+    deleteUserAccount,
+    addToast
+  } = useApp();
 
-  // Parse active tab from URL query params (e.g. /app/settings?tab=notifications)
   const [activeTab, setActiveTab] = useState<'PROFILE' | 'SECURITY' | 'NOTIFICATIONS' | 'ACCOUNT'>(() => {
     if (typeof window !== 'undefined') {
       const sp = new URLSearchParams(window.location.search);
@@ -37,30 +45,29 @@ export const SettingsPage: React.FC = () => {
   const [phone, setPhone] = useState(currentUser?.phone || '');
   const [isSendingReset, setIsSendingReset] = useState(false);
 
+  // Notifications preference toggles (strictly persisted in SQLite via /api/users/preferences)
+  const [accountAlerts, setAccountAlerts] = useState<boolean>(preferences?.accountAlerts ?? true);
+  const [publishingAlerts, setPublishingAlerts] = useState<boolean>(preferences?.publishingAlerts ?? true);
+  const [isSavingNotifications, setIsSavingNotifications] = useState(false);
+
+  // Account Deletion state
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
   useEffect(() => {
     if (business?.name) setBizName(business.name);
     if (currentUser?.email) setEmail(currentUser.email);
     if (currentUser?.phone !== undefined) setPhone(currentUser.phone || '');
   }, [business?.name, currentUser?.email, currentUser?.phone]);
 
-  // Notifications preference toggles (persisted)
-  const [accountAlerts, setAccountAlerts] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('campusconnect_pref_account_alerts');
-      return saved !== null ? saved === 'true' : true;
-    } catch {
-      return true;
+  useEffect(() => {
+    if (preferences) {
+      setAccountAlerts(preferences.accountAlerts);
+      setPublishingAlerts(preferences.publishingAlerts);
     }
-  });
-  const [publishingAlerts, setPublishingAlerts] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('campusconnect_pref_publishing_alerts');
-      return saved !== null ? saved === 'true' : true;
-    } catch {
-      return true;
-    }
-  });
-  const [isSavingNotifications, setIsSavingNotifications] = useState(false);
+  }, [preferences]);
 
   const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,16 +75,15 @@ export const SettingsPage: React.FC = () => {
     updateUserProfile({ name: bizName, email, phone });
   };
 
-  const handleSaveNotifications = () => {
+  const handleSaveNotifications = async () => {
     setIsSavingNotifications(true);
     try {
-      localStorage.setItem('campusconnect_pref_account_alerts', String(accountAlerts));
-      localStorage.setItem('campusconnect_pref_publishing_alerts', String(publishingAlerts));
-    } catch {}
-    setTimeout(() => {
+      await savePreferences({ accountAlerts, publishingAlerts });
+    } catch {
+      // toast emitted by savePreferences
+    } finally {
       setIsSavingNotifications(false);
-      addToast('Preferences Saved', 'Your email notification preferences have been saved.', 'success');
-    }, 300);
+    }
   };
 
   const handleSendResetEmail = async () => {
@@ -110,10 +116,25 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleDeleteWorkspaceAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deletePassword.trim()) {
+      setDeleteError('Please enter your current password to confirm permanent deletion.');
+      return;
+    }
+    setIsDeleting(true);
+    setDeleteError(null);
+    try {
+      await deleteUserAccount(deletePassword);
+    } catch (err: any) {
+      setDeleteError(err?.message || 'Account deletion failed.');
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
   return (
     <div className="p-6 sm:p-8 max-w-6xl mx-auto font-sans space-y-6 relative">
-      
-      {/* Settings Top Title */}
       <div>
         <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
           Settings
@@ -121,8 +142,7 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-12 gap-6 sm:gap-8 items-start">
-        
-        {/* Left Sub-nav (matching Image 6 exactly) */}
+        {/* Left Sub-nav */}
         <div className="md:col-span-4 space-y-1.5">
           <button
             type="button"
@@ -177,14 +197,11 @@ export const SettingsPage: React.FC = () => {
           </button>
         </div>
 
-        {/* Right Content Card (matching Image 6 exactly) */}
+        {/* Right Content Card */}
         <div className="md:col-span-8 bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/90 shadow-2xs">
-          
-          {/* ================= NOTIFICATIONS TAB (Image 6) ================= */}
+          {/* ================= NOTIFICATIONS TAB ================= */}
           {activeTab === 'NOTIFICATIONS' && (
             <div className="space-y-6 animate-in fade-in duration-150">
-              
-              {/* Header */}
               <div>
                 <h2 className="text-xl font-bold text-slate-950 tracking-tight">
                   Email notifications
@@ -195,9 +212,7 @@ export const SettingsPage: React.FC = () => {
                 </p>
               </div>
 
-              {/* Preferences Card with 3 Rows */}
               <div className="border border-slate-200/90 rounded-2xl divide-y divide-slate-100 overflow-hidden bg-white">
-                
                 {/* 1. Account alerts */}
                 <div className="p-4 sm:p-5 flex items-center justify-between gap-4">
                   <div className="space-y-0.5">
@@ -233,7 +248,7 @@ export const SettingsPage: React.FC = () => {
                       Publishing
                     </h3>
                     <p className="text-xs text-slate-500">
-                      When a post you created goes live.
+                      When a scheduled or live post goes live or requires attention.
                     </p>
                   </div>
                   <button
@@ -270,21 +285,18 @@ export const SettingsPage: React.FC = () => {
                     </span>
                   </div>
                 </div>
-
               </div>
 
-              {/* Save Preferences Button */}
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
                   disabled={isSavingNotifications}
                   onClick={handleSaveNotifications}
-                  className="px-6 py-2.5 rounded-xl bg-[#6A9BF6] hover:bg-blue-600 active:scale-98 text-white font-semibold text-xs shadow-xs transition-all cursor-pointer disabled:opacity-50"
+                  className="px-6 py-2.5 rounded-xl bg-[#1D64EC] hover:bg-blue-700 active:scale-98 text-white font-semibold text-xs shadow-xs transition-all cursor-pointer disabled:opacity-50"
                 >
                   {isSavingNotifications ? 'Saving...' : 'Save preferences'}
                 </button>
               </div>
-
             </div>
           )}
 
@@ -375,28 +387,76 @@ export const SettingsPage: React.FC = () => {
             <div className="space-y-4 text-xs animate-in fade-in duration-150">
               <div>
                 <h2 className="text-xl font-bold text-slate-950">Account</h2>
-                <p className="text-slate-500 mt-1">Workspace account and data deletion.</p>
+                <p className="text-slate-500 mt-1">Workspace account and permanent data deletion.</p>
               </div>
-              <div className="p-4 rounded-xl border border-rose-200 bg-rose-50/50 flex items-center justify-between">
-                <div>
-                  <div className="font-bold text-rose-900">Delete workspace</div>
-                  <div className="text-slate-500 text-[11px]">Permanently delete your account and unlink Instagram</div>
+              <div className="p-4 rounded-xl border border-rose-200 bg-rose-50/50 space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="font-bold text-rose-900">Delete workspace &amp; account</div>
+                    <div className="text-slate-600 text-[11px]">
+                      Permanently deletes your account, preferences, connected Instagram tokens, scheduled posts, comments, and conversations.
+                    </div>
+                  </div>
+                  {!showDeleteConfirm && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDeleteConfirm(true);
+                        setDeleteError(null);
+                      }}
+                      className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs cursor-pointer shrink-0"
+                    >
+                      Delete Account
+                    </button>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => addToast('Notice', 'Please contact support to request account purge.', 'info')}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold text-xs cursor-pointer"
-                >
-                  Delete
-                </button>
+
+                {showDeleteConfirm && (
+                  <form onSubmit={handleDeleteWorkspaceAccount} className="pt-3 border-t border-rose-200 space-y-3">
+                    <div className="flex items-center gap-2 text-rose-800 font-bold">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>Confirm permanent account deletion</span>
+                    </div>
+                    {deleteError && (
+                      <div className="p-2.5 rounded-lg bg-rose-100 border border-rose-300 text-rose-800 font-semibold">
+                        {deleteError}
+                      </div>
+                    )}
+                    <input
+                      type="password"
+                      value={deletePassword}
+                      onChange={(e) => setDeletePassword(e.target.value)}
+                      placeholder="Enter your current password to confirm..."
+                      required
+                      className="w-full bg-white border border-rose-300 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:border-rose-500"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowDeleteConfirm(false);
+                          setDeletePassword('');
+                          setDeleteError(null);
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 hover:bg-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isDeleting}
+                        className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {isDeleting ? 'Deleting...' : 'Permanently Delete'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             </div>
           )}
-
         </div>
-
       </div>
-
     </div>
   );
 };

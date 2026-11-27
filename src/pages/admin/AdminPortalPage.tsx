@@ -41,7 +41,22 @@ import {
   query, 
   where 
 } from 'firebase/firestore';
-import { db } from '../../lib/firebase';
+import { db, auth } from '../../lib/firebase';
+
+const toFirestoreUniversityPayload = (u: University) => ({
+  id: u.id,
+  name: u.name,
+  slug: u.slug,
+  ...(u.logoUrl ? { logoUrl: u.logoUrl.slice(0, 1000) } : {}),
+  ...(u.description ? { description: u.description.slice(0, 2000) } : {}),
+  ...(u.location ? { location: u.location.slice(0, 200) } : {}),
+  ...(u.officialWebsiteUrl ? { officialWebsiteUrl: u.officialWebsiteUrl.slice(0, 1000) } : {}),
+  ...(u.instagramProfileUrl ? { instagramProfileUrl: u.instagramProfileUrl.slice(0, 1000) } : {}),
+  communityEnabled: u.communityEnabled !== false,
+  studentCount: typeof u.studentCount === 'number' ? u.studentCount : 0,
+  createdAt: u.createdAt || new Date().toISOString(),
+  updatedAt: u.updatedAt || new Date().toISOString()
+});
 import { 
   FeaturedSubmission, 
   University, 
@@ -212,7 +227,7 @@ export const AdminPortalPage: React.FC = () => {
 
   // Real-time Firestore sync & direct dynamic fetching for universities
   useEffect(() => {
-    const universitiesRef = collection(db, 'universities');
+    const universitiesRef = query(collection(db, 'universities'), where('communityEnabled', '==', true));
 
     const unsubscribe = onSnapshot(
       universitiesRef,
@@ -825,22 +840,26 @@ export const AdminPortalPage: React.FC = () => {
           updatedAt: new Date().toISOString()
         };
 
-        // 1. Direct database-level update in Firestore
-        try {
-          await setDoc(doc(db, 'universities', editingCampus.id), updatedCampus, { merge: true });
-        } catch (fsErr) {
-          console.warn('Firestore campus update notice:', fsErr);
+        // 1. Authoritative backend update in SQLite
+        const savedCampus = await updateAdminCampus(editingCampus.id, updatedCampus);
+        const mergedCampus = { ...updatedCampus, ...(savedCampus || {}) };
+
+        // 2. Optional Firestore mirror when signed into Firebase
+        if (auth.currentUser) {
+          try {
+            await setDoc(doc(db, 'universities', editingCampus.id), toFirestoreUniversityPayload(mergedCampus), { merge: true });
+          } catch (fsErr) {
+            console.warn('Firestore campus update notice:', fsErr);
+          }
         }
 
-        // 2. Synchronize server backend
-        try {
-          await updateAdminCampus(editingCampus.id, updatedCampus);
-        } catch {}
-
-        // 3. Update UI state immediately
-        setCampuses(prev => prev.map(c => c.id === editingCampus.id ? updatedCampus : c));
-        addOrUpdateCampus(updatedCampus);
-        addToast('Campus Updated', `Saved settings for ${newCampusName}.`, 'success');
+        // 3. Update UI state & close modal
+        setCampuses(prev => prev.map(c => c.id === editingCampus.id ? mergedCampus : c));
+        addOrUpdateCampus(mergedCampus);
+        addToast('Campus Updated', `Saved settings for ${mergedCampus.name}.`, 'success');
+        setShowCreateCampusModal(false);
+        setEditingCampus(null);
+        resetCampusForm();
       } else {
         // Create new
         const docId = 'uni_' + newCampusSlug.trim().replace(/[^a-z0-9]/g, '');
@@ -870,33 +889,34 @@ export const AdminPortalPage: React.FC = () => {
           updatedAt: new Date().toISOString()
         };
 
-        // 1. Update UI state immediately (instant rendering in Campus Management & Overview)
+        // 1. Authoritative backend creation in SQLite
+        const createdCampus = await createAdminCampus(newPayload);
+        const persistedCampus = { ...newPayload, ...(createdCampus || {}) };
+
+        // 2. Optional Firestore mirror when signed into Firebase
+        if (auth.currentUser) {
+          try {
+            await setDoc(doc(db, 'universities', persistedCampus.id), toFirestoreUniversityPayload(persistedCampus));
+          } catch (fsErr) {
+            console.warn('Firestore campus create notice:', fsErr);
+          }
+        }
+
+        // 3. Update UI state cleanly after persistence succeeds
         setCampuses(prev => {
-          const filtered = prev.filter(c => c.id !== newPayload.id && c.slug !== newPayload.slug);
-          const next = [newPayload, ...filtered];
+          const filtered = prev.filter(c => c.id !== persistedCampus.id && c.slug !== persistedCampus.slug);
+          const next = [persistedCampus, ...filtered];
           try {
             localStorage.setItem('campusconnect_campuses', JSON.stringify(next));
           } catch {}
           return next;
         });
-        addOrUpdateCampus(newPayload);
-        addToast('Campus Created', `Created ${newPayload.name}. Canonical route: /ig/${newPayload.slug}`, 'success');
+        addOrUpdateCampus(persistedCampus);
+        addToast('Campus Created', `Created ${persistedCampus.name}. Canonical route: /ig/${persistedCampus.slug}`, 'success');
 
         setShowCreateCampusModal(false);
         setEditingCampus(null);
         resetCampusForm();
-
-        // 2. Direct database-level creation in Firestore (asynchronous background persistence)
-        try {
-          await setDoc(doc(db, 'universities', docId), newPayload);
-        } catch (fsErr) {
-          console.warn('Firestore campus create notice:', fsErr);
-        }
-
-        // 3. Synchronize server backend
-        try {
-          await createAdminCampus(newPayload);
-        } catch {}
       }
     } catch (err: any) {
       setCampusError(err.message || 'Failed to save campus.');
@@ -950,8 +970,14 @@ export const AdminPortalPage: React.FC = () => {
     setCampuses(prev => prev.map(item => item.id === c.id ? updated : item));
     addOrUpdateCampus(updated);
     try {
-      await setDoc(doc(db, 'universities', c.id), { communityEnabled: nextStatus, updatedAt: updated.updatedAt }, { merge: true });
       await updateAdminCampus(c.id, { communityEnabled: nextStatus });
+      if (auth.currentUser) {
+        try {
+          await setDoc(doc(db, 'universities', c.id), toFirestoreUniversityPayload(updated), { merge: true });
+        } catch (fsErr) {
+          console.warn('Firestore campus status mirror notice:', fsErr);
+        }
+      }
       addToast(
         nextStatus ? 'Campus Activated' : 'Campus Deactivated',
         `${c.name} is now ${nextStatus ? 'live' : 'paused'}.`,
@@ -959,6 +985,9 @@ export const AdminPortalPage: React.FC = () => {
       );
       loadAllAdminData();
     } catch (err: any) {
+      // Roll back optimistic state on backend failure
+      setCampuses(prev => prev.map(item => item.id === c.id ? c : item));
+      addOrUpdateCampus(c);
       addToast('Error', err.message || 'Failed to update campus status.', 'error');
     }
   };
@@ -968,7 +997,7 @@ export const AdminPortalPage: React.FC = () => {
     setCampusPendingDelete(c);
   };
 
-  // Perform Delete execution: Triggers a database-level removal in Firestore and updates UI immediately
+  // Perform Delete execution: Authoritative SQLite deletion first, then UI + optional Firestore cleanup
   const handleConfirmDeleteCampus = async () => {
     if (!campusPendingDelete) return;
     const c = campusPendingDelete;
@@ -977,12 +1006,14 @@ export const AdminPortalPage: React.FC = () => {
     setIsDeletingCampus(true);
 
     try {
-      // 1. Instantly update UI immediately (optimistic UI update)
+      // 1. Authoritative backend database deletion first
+      await deleteAdminCampus(targetId);
+
+      // 2. Update UI state & local cache after server confirms deletion
       setCampuses(prev => prev.filter(item => item.id !== targetId && item.slug !== targetSlug));
       removeCampus(targetId);
       if (targetSlug) removeCampus(targetSlug);
 
-      // Clean local storage cache immediately
       try {
         const stored = localStorage.getItem('campusconnect_campuses');
         if (stored) {
@@ -992,31 +1023,26 @@ export const AdminPortalPage: React.FC = () => {
         }
       } catch {}
 
-      // 2. Trigger actual database-level removal directly in Firestore
-      try {
-        await deleteDoc(doc(db, 'universities', targetId));
-      } catch (fsErr) {
-        console.warn('Direct doc delete by ID notice:', fsErr);
-      }
-
-      if (targetSlug && targetSlug !== targetId) {
+      // 3. Optional Firestore cleanup when signed into Firebase
+      if (auth.currentUser) {
         try {
-          await deleteDoc(doc(db, 'universities', targetSlug));
+          await deleteDoc(doc(db, 'universities', targetId));
+        } catch {}
+
+        if (targetSlug && targetSlug !== targetId) {
+          try {
+            await deleteDoc(doc(db, 'universities', targetSlug));
+          } catch {}
+        }
+
+        try {
+          const q = query(collection(db, 'universities'), where('slug', '==', targetSlug));
+          const querySnap = await getDocs(q);
+          for (const docSnapshot of querySnap.docs) {
+            await deleteDoc(doc(db, 'universities', docSnapshot.id));
+          }
         } catch {}
       }
-
-      try {
-        const q = query(collection(db, 'universities'), where('slug', '==', targetSlug));
-        const querySnap = await getDocs(q);
-        for (const docSnapshot of querySnap.docs) {
-          await deleteDoc(doc(db, 'universities', docSnapshot.id));
-        }
-      } catch (qErr) {
-        console.warn('Firestore slug query cleanup notice:', qErr);
-      }
-
-      // 3. Keep backend database in sync as well
-      await deleteAdminCampus(targetId);
 
       addToast('Campus Deleted', `Successfully removed ${c.name} from the database.`, 'success');
       setCampusPendingDelete(null);
@@ -3057,15 +3083,21 @@ export const AdminPortalPage: React.FC = () => {
                       isDarkMode ? 'bg-[#0A0E1A] border-slate-800' : 'bg-slate-50 border-slate-200'
                     }`}>
                       <div>
-                        <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{(acc.followersCount ?? 0).toLocaleString()}</div>
+                        <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                          {typeof acc.followersCount === 'number' ? acc.followersCount.toLocaleString() : '—'}
+                        </div>
                         <div className="text-[10px] text-slate-500">Followers</div>
                       </div>
                       <div>
-                        <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{acc.mediaCount ?? 0}</div>
+                        <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                          {typeof acc.mediaCount === 'number' ? acc.mediaCount.toLocaleString() : '—'}
+                        </div>
                         <div className="text-[10px] text-slate-500">Posts</div>
                       </div>
                       <div>
-                        <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{(((acc.reach28d ?? 0) / 1000)).toFixed(1)}K</div>
+                        <div className={`text-xs font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                          {typeof acc.reach28d === 'number' ? `${(acc.reach28d / 1000).toFixed(1)}K` : '—'}
+                        </div>
                         <div className="text-[10px] text-slate-500">28d Reach</div>
                       </div>
                     </div>
@@ -3313,14 +3345,14 @@ export const AdminPortalPage: React.FC = () => {
                 </span>
               </div>
               <p className={`text-xs sm:text-sm ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                Third-party production gateways for Stripe payments and transactional email. Instagram publishing and account management operate directly without requiring external integration.
+                Third-party production gateways for Stripe payments, transactional email, Firebase, and Meta / Instagram Graph API.
               </p>
             </div>
 
             {/* Environment Health Summary Banner */}
             {(() => {
               const configuredCount = integrationsList.filter(i => i?.configured).length;
-              const totalCount = integrationsList.length || 3;
+              const totalCount = integrationsList.length || 4;
               const allConfigured = configuredCount >= totalCount && totalCount > 0;
 
               return (
@@ -3353,8 +3385,8 @@ export const AdminPortalPage: React.FC = () => {
                           : isDarkMode ? 'text-amber-400/80' : 'text-amber-700'
                       }`}>
                         {allConfigured
-                          ? 'Stripe checkouts and transactional email gateways are fully authorized.'
-                          : 'External Stripe & email keys remain deferred until hosting setup. Add provider credentials below or via hosting environment variables when deploying.'}
+                          ? 'Stripe, transactional email, Firebase, and Meta / Instagram Graph API gateways are configured.'
+                          : 'External Stripe, email, and Meta Graph API credentials can be supplied here or via hosting environment variables when deploying.'}
                       </div>
                     </div>
                   </div>
@@ -3773,6 +3805,154 @@ export const AdminPortalPage: React.FC = () => {
                       >
                         {isTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-500" />}
                         <span>{firebaseInt.configured ? 'Test Firestore Connection' : 'Requires Config to Test'}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* CARD 4: META / INSTAGRAM GRAPH API */}
+              {(() => {
+                const metaInt = integrationsList.find(i => i.id === 'meta_instagram') || {
+                  id: 'meta_instagram',
+                  name: 'Meta / Instagram Graph API',
+                  category: 'Social Publishing & Insights',
+                  status: 'NOT_CONFIGURED',
+                  configured: false,
+                  lastVerifiedAt: null,
+                  details: 'Official Meta OAuth 2.0 & Instagram Graph API integration for Business/Creator accounts, content publishing, comments, DMs, webhooks, and insights.',
+                  keys: { appId: '', appSecret: '', webhookVerifyToken: '', graphApiVersion: 'v21.0' }
+                };
+                const isTesting = testingIntegrationId === 'meta_instagram';
+                const origin = typeof window !== 'undefined' ? window.location.origin : 'https://campusconnect.app';
+
+                return (
+                  <div className={`p-6 rounded-3xl border flex flex-col justify-between space-y-5 transition-all lg:col-span-2 ${
+                    isDarkMode ? 'bg-[#131B2E] border-slate-800' : 'bg-white border-slate-200/90 shadow-2xs hover:shadow-md'
+                  }`}>
+                    <div className="space-y-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-amber-500/15 via-rose-500/15 to-purple-600/15 text-pink-500 flex items-center justify-center">
+                            <Instagram className="w-5 h-5" />
+                          </div>
+                          <div>
+                            <h3 className={`text-base font-extrabold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
+                              Meta / Instagram Graph API
+                            </h3>
+                            <div className="text-[11px] text-pink-500 font-semibold">
+                              OAuth 2.0, Publishing, Comments, DMs &amp; Webhooks
+                            </div>
+                          </div>
+                        </div>
+
+                        <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                          metaInt.configured
+                            ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+                            : 'bg-amber-500/10 text-amber-600 dark:text-amber-500 border border-amber-500/20'
+                        }`}>
+                          {metaInt.configured ? 'CONFIGURED' : 'NOT CONFIGURED'}
+                        </span>
+                      </div>
+
+                      <p className={`text-xs leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+                        Authorizes Instagram Business &amp; Creator accounts via Meta OAuth, publishes media containers, syncs insights, moderates comments, delivers Direct Messages, and verifies <code className="font-mono text-[11px]">X-Hub-Signature-256</code> webhooks.
+                      </p>
+
+                      <div className={`p-3.5 rounded-2xl border text-xs space-y-2 ${
+                        isDarkMode ? 'bg-[#0A0E1A] border-slate-800/90' : 'bg-slate-50 border-slate-200/80'
+                      }`}>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Configured Meta App &amp; Endpoint URLs
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 font-mono text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Meta App ID:</span>
+                            <span className={metaInt.keys?.appId ? 'text-blue-500 font-semibold' : 'text-amber-500 font-medium'}>
+                              {metaInt.keys?.appId || 'Not Configured (Required)'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Meta App Secret:</span>
+                            <span className={metaInt.keys?.appSecret ? 'text-emerald-500 font-semibold' : 'text-amber-500 font-medium'}>
+                              {metaInt.keys?.appSecret ? '••••••••••••' : 'Not Configured (Required)'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Webhook Token:</span>
+                            <span className={metaInt.keys?.webhookVerifyToken ? 'text-emerald-500 font-semibold' : 'text-amber-500 font-medium'}>
+                              {metaInt.keys?.webhookVerifyToken ? '••••••••••••' : 'Not Configured (Required)'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Graph Version:</span>
+                            <span className="text-blue-500 font-semibold">{metaInt.keys?.graphApiVersion || 'v21.0'}</span>
+                          </div>
+                        </div>
+
+                        <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800 space-y-1.5 font-mono text-[10px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>OAuth Redirect URI:</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const url = `${origin}/api/instagram/oauth/callback`;
+                                navigator.clipboard.writeText(url);
+                                addToast('Copied', 'OAuth Redirect URI copied to clipboard.', 'success');
+                              }}
+                              className="text-blue-500 hover:underline truncate max-w-[360px] cursor-pointer text-right"
+                            >
+                              {`${origin}/api/instagram/oauth/callback`}
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Webhook Callback URL:</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const url = `${origin}/api/webhooks/meta`;
+                                navigator.clipboard.writeText(url);
+                                addToast('Copied', 'Meta Webhook URL copied to clipboard.', 'success');
+                              }}
+                              className="text-blue-500 hover:underline truncate max-w-[360px] cursor-pointer text-right"
+                            >
+                              {`${origin}/api/webhooks/meta`}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className={`text-[11px] flex items-center justify-between ${
+                        isDarkMode ? 'text-slate-400' : 'text-slate-500'
+                      }`}>
+                        <span>Last Verified:</span>
+                        <span className="font-mono text-[10px]">
+                          {safeFormatDateTime(metaInt.lastVerifiedAt, 'Never tested')}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenConfigureIntegration(metaInt)}
+                        className="w-full py-2.5 rounded-xl bg-pink-600 hover:bg-pink-500 text-white font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-pink-600/20 transition-all"
+                      >
+                        <Key className="w-3.5 h-3.5" />
+                        <span>{metaInt.configured ? 'Edit Meta App Credentials' : 'Add Meta App Credentials'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleTestIntegrationHandshake('meta_instagram')}
+                        disabled={isTesting || !metaInt.configured}
+                        className={`w-full py-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                          isDarkMode ? 'bg-slate-900 border-slate-800 hover:bg-slate-800 text-slate-300' : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {isTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin text-pink-500" />}
+                        <span>{metaInt.configured ? 'Verify Meta App Handshake' : 'Requires Keys to Test'}</span>
                       </button>
                     </div>
                   </div>
@@ -4844,6 +5024,69 @@ export const AdminPortalPage: React.FC = () => {
                 </div>
               )}
 
+              {editingIntegration.id === 'meta_instagram' && (
+                <div className="space-y-3">
+                  <div>
+                    <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                      Meta App ID (META_APP_ID)
+                    </label>
+                    <input
+                      type="text"
+                      value={integrationKeysForm['appId'] || ''}
+                      onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, appId: e.target.value })}
+                      placeholder="123456789012345"
+                      className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                        isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                      Meta App Secret (META_APP_SECRET)
+                    </label>
+                    <input
+                      type="password"
+                      value={integrationKeysForm['appSecret'] || ''}
+                      onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, appSecret: e.target.value })}
+                      placeholder="32-char Meta App Secret"
+                      className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                        isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                      }`}
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                        Webhook Verify Token (META_WEBHOOK_VERIFY_TOKEN)
+                      </label>
+                      <input
+                        type="password"
+                        value={integrationKeysForm['webhookVerifyToken'] || ''}
+                        onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, webhookVerifyToken: e.target.value })}
+                        placeholder="custom_webhook_verify_secret"
+                        className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                          isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                        }`}
+                      />
+                    </div>
+                    <div>
+                      <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                        Graph API Version
+                      </label>
+                      <input
+                        type="text"
+                        value={integrationKeysForm['graphApiVersion'] || 'v21.0'}
+                        onChange={(e) => setIntegrationKeysForm({ ...integrationKeysForm, graphApiVersion: e.target.value })}
+                        placeholder="v21.0"
+                        className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
+                          isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
+                        }`}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className={`pt-3 border-t flex items-center justify-between gap-3 ${
                 isDarkMode ? 'border-slate-800' : 'border-slate-100'
               }`}>
@@ -4942,7 +5185,7 @@ export const AdminPortalPage: React.FC = () => {
                 </span>
               </div>
               <p className={`text-[11px] ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                Direct Instagram publishing is active for administrators to publish approved student submissions.
+                Leave the URL field blank only if {publishModalSub.universityInstagramHandle} has an active Meta OAuth connection; otherwise paste the confirmed live Instagram post URL after publishing.
               </p>
             </div>
 
@@ -4987,13 +5230,13 @@ export const AdminPortalPage: React.FC = () => {
               {/* Optional Custom Post URL */}
               <div>
                 <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
-                  Instagram Post URL (Generated automatically or paste live URL)
+                  Confirmed Instagram Post URL (required unless published via Meta OAuth)
                 </label>
                 <input
                   type="url"
                   value={customPublishUrl}
                   onChange={(e) => setCustomPublishUrl(e.target.value)}
-                  placeholder={`https://www.instagram.com/p/... (leave blank to auto-generate post link)`}
+                  placeholder={`https://www.instagram.com/p/... (blank publishes via connected Meta OAuth account)`}
                   className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
                     isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
                   }`}

@@ -185,7 +185,9 @@ export const CommandPalette: React.FC = () => {
                     </div>
                     <div>
                       <div className="text-xs font-bold text-slate-900">@{acct.username}</div>
-                      <div className="text-[11px] text-slate-500">{acct.displayName} · {(acct.followersCount / 1000).toFixed(1)}K followers</div>
+                      <div className="text-[11px] text-slate-500">
+                        {acct.displayName} · {typeof acct.followersCount === 'number' ? `${(acct.followersCount / 1000).toFixed(1)}K followers` : 'Followers unavailable'}
+                      </div>
                     </div>
                   </div>
                   <span className="text-[10px] text-[#1D64EC] font-semibold">Switch</span>

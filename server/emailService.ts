@@ -1069,14 +1069,17 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
           attemptsUsed = attempt;
           try {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 10000);
             const response = await fetch('https://api.resend.com/emails', {
               method: 'POST',
               headers: {
                 'Authorization': `Bearer ${resendApiKey}`,
                 'Content-Type': 'application/json'
               },
-              body: JSON.stringify(payload)
-            });
+              body: JSON.stringify(payload),
+              signal: controller.signal
+            }).finally(() => clearTimeout(timer));
             const jsonData = await response.json().catch(() => ({}));
             lastRes = response;
             lastData = jsonData;
@@ -1197,6 +1200,8 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
               ? renderedHtml.replace(/(<body[^>]*>)/i, `$1\n${bannerHtml}`)
               : `${bannerHtml}\n${renderedHtml}`;
 
+            const ownerController = new AbortController();
+            const ownerTimer = setTimeout(() => ownerController.abort(), 10000);
             const ownerRes = await fetch('https://api.resend.com/emails', {
               method: 'POST',
               headers: {
@@ -1210,8 +1215,9 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
                 subject: `[Sandbox Copy -> ${params.recipient}] ${finalSubject}`,
                 html: forwardedHtml,
                 text: `Resend Sandbox Test Copy (Intended recipient: ${params.recipient})\n\n${plainText}`
-              })
-            });
+              }),
+              signal: ownerController.signal
+            }).finally(() => clearTimeout(ownerTimer));
             const ownerData: any = await ownerRes.json().catch(() => ({}));
             metadataPayload.sandboxForwardResponse = { status: ownerRes.status, data: ownerData };
             if (ownerRes.ok && ownerData?.id) {

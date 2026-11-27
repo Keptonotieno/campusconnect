@@ -12,7 +12,14 @@ import {
   CentralEmailConfig,
   UniversityEmailIdentity,
   UniversityEmailTemplate,
-  DetailedEmailLog
+  DetailedEmailLog,
+  InstagramPost,
+  Comment,
+  Conversation,
+  DirectMessage,
+  NotificationItem,
+  InsightsSnapshotPoint,
+  UserPreferences
 } from '../src/types';
 import { VERIFIED_UNIVERSITIES } from '../src/data/universities';
 import { encryptSecret, decryptSecret, sha256Hex, hmacSha256Hex } from './security';
@@ -67,8 +74,8 @@ export interface UploadedFileRecord {
   id: string;
   ownerUid: string;
   universityId?: string;
-  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
-  ext: 'jpg' | 'png' | 'webp';
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'video/mp4';
+  ext: 'jpg' | 'png' | 'webp' | 'mp4';
   sizeBytes: number;
   sha256: string;
   isPublic: boolean;
@@ -89,7 +96,9 @@ export interface IntegrationConfig {
   keys: Record<string, string>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.CAMPUSCONNECT_DATA_DIR
+  ? path.resolve(process.env.CAMPUSCONNECT_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -113,6 +122,17 @@ export class SQLiteStorage {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
+    this.db.pragma('busy_timeout = 5000');
+  }
+
+  private safeParseJson<T>(raw: string | null | undefined, context: string): T | null {
+    if (!raw || typeof raw !== 'string') return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch (err) {
+      console.error(`[SQLite] Skipping malformed JSON in ${context}:`, err);
+      return null;
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string) {
@@ -135,6 +155,61 @@ export class SQLiteStorage {
 
     this.ensureColumn('audit_logs', 'prev_hash', 'TEXT');
     this.ensureColumn('audit_logs', 'entry_hash', 'TEXT');
+
+    this.ensureColumn('instagram_accounts', 'owner_uid', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'ig_user_id', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'page_id', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'auth_mode', "TEXT DEFAULT 'META_OAUTH'");
+    this.ensureColumn('instagram_accounts', 'access_token_enc', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'token_expires_at', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'last_synced_at', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'sync_error', 'TEXT');
+    this.ensureColumn('instagram_accounts', 'permissions_json', 'TEXT');
+
+    // Rebuild instagram_accounts if legacy schema has global UNIQUE(username) blocking multi-tenant connections
+    const igTableMeta = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'instagram_accounts'")
+      .get() as { sql?: string } | undefined;
+    if (igTableMeta?.sql && /username\s+TEXT\s+UNIQUE/i.test(igTableMeta.sql)) {
+      this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE instagram_accounts_v2 (
+            id TEXT PRIMARY KEY,
+            owner_uid TEXT,
+            ig_user_id TEXT,
+            page_id TEXT,
+            username TEXT NOT NULL,
+            university_id TEXT,
+            university_name TEXT,
+            status TEXT NOT NULL DEFAULT 'CONNECTED',
+            auth_mode TEXT DEFAULT 'META_OAUTH',
+            access_token_enc TEXT,
+            token_expires_at TEXT,
+            last_synced_at TEXT,
+            sync_error TEXT,
+            permissions_json TEXT,
+            connected_at TEXT NOT NULL,
+            follower_count INTEGER,
+            profile_picture_url TEXT,
+            raw_json TEXT NOT NULL
+          );
+          INSERT INTO instagram_accounts_v2 (
+            id, owner_uid, ig_user_id, page_id, username, university_id, university_name,
+            status, auth_mode, access_token_enc, token_expires_at, last_synced_at,
+            sync_error, permissions_json, connected_at, follower_count, profile_picture_url, raw_json
+          )
+          SELECT
+            id, owner_uid, ig_user_id, page_id, username, university_id, university_name,
+            status, auth_mode, access_token_enc, token_expires_at, last_synced_at,
+            sync_error, permissions_json, connected_at, follower_count, profile_picture_url, raw_json
+          FROM instagram_accounts;
+          DROP TABLE instagram_accounts;
+          ALTER TABLE instagram_accounts_v2 RENAME TO instagram_accounts;
+        `);
+      })();
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_ig_accounts_owner ON instagram_accounts(owner_uid)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_ig_accounts_ig_uid ON instagram_accounts(ig_user_id)');
   }
 
   private cleanupSensitiveJsonArtifacts() {
@@ -245,12 +320,21 @@ export class SQLiteStorage {
 
       CREATE TABLE IF NOT EXISTS instagram_accounts (
         id TEXT PRIMARY KEY,
-        username TEXT UNIQUE NOT NULL,
+        owner_uid TEXT,
+        ig_user_id TEXT,
+        page_id TEXT,
+        username TEXT NOT NULL,
         university_id TEXT,
         university_name TEXT,
         status TEXT NOT NULL DEFAULT 'CONNECTED',
+        auth_mode TEXT DEFAULT 'META_OAUTH',
+        access_token_enc TEXT,
+        token_expires_at TEXT,
+        last_synced_at TEXT,
+        sync_error TEXT,
+        permissions_json TEXT,
         connected_at TEXT NOT NULL,
-        follower_count INTEGER DEFAULT 0,
+        follower_count INTEGER,
         profile_picture_url TEXT,
         raw_json TEXT NOT NULL
       );
@@ -432,6 +516,129 @@ export class SQLiteStorage {
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS instagram_posts (
+        id TEXT PRIMARY KEY,
+        owner_uid TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        account_username TEXT NOT NULL,
+        ig_media_id TEXT,
+        ig_permalink TEXT,
+        media_type TEXT NOT NULL,
+        media_urls_json TEXT NOT NULL,
+        caption TEXT NOT NULL,
+        hashtags TEXT,
+        status TEXT NOT NULL,
+        scheduled_for TEXT,
+        published_at TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
+        idempotency_key TEXT UNIQUE,
+        failure_reason TEXT,
+        metrics_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS instagram_comments (
+        id TEXT PRIMARY KEY,
+        owner_uid TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        post_id TEXT,
+        ig_comment_id TEXT,
+        ig_media_id TEXT,
+        post_permalink TEXT,
+        post_thumbnail TEXT,
+        from_username TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'UNREPLIED',
+        replies_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS instagram_conversations (
+        id TEXT PRIMARY KEY,
+        owner_uid TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        ig_thread_id TEXT,
+        recipient_ig_id TEXT,
+        customer_username TEXT NOT NULL,
+        customer_display_name TEXT,
+        customer_avatar TEXT,
+        last_message TEXT,
+        last_message_at TEXT NOT NULL,
+        last_customer_message_at TEXT,
+        unread_count INTEGER NOT NULL DEFAULT 0,
+        is_important INTEGER NOT NULL DEFAULT 0,
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        raw_json TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS instagram_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        ig_message_id TEXT,
+        sender TEXT NOT NULL,
+        text TEXT NOT NULL,
+        attachments_json TEXT,
+        status TEXT NOT NULL DEFAULT 'SENT',
+        error_message TEXT,
+        read INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS account_insights_snapshots (
+        id TEXT PRIMARY KEY,
+        owner_uid TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        followers_count INTEGER,
+        reach INTEGER,
+        impressions INTEGER,
+        profile_views INTEGER,
+        accounts_engaged INTEGER,
+        interactions INTEGER,
+        hourly_activity_json TEXT,
+        raw_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(account_id, date)
+      );
+
+      CREATE TABLE IF NOT EXISTS workspace_notifications (
+        id TEXT PRIMARY KEY,
+        recipient_uid TEXT NOT NULL,
+        account_id TEXT,
+        type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        related_id TEXT,
+        link TEXT,
+        read INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS oauth_states (
+        state_hash TEXT PRIMARY KEY,
+        owner_uid TEXT NOT NULL,
+        university_id TEXT,
+        university_name TEXT,
+        redirect_origin TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_preferences (
+        user_id TEXT PRIMARY KEY,
+        account_alerts INTEGER NOT NULL DEFAULT 1,
+        publishing_alerts INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS webhook_events_seen (
+        event_hash TEXT PRIMARY KEY,
+        received_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_campuses_slug ON campuses(slug);
       CREATE INDEX IF NOT EXISTS idx_submissions_uni ON submissions(university_id);
       CREATE INDEX IF NOT EXISTS idx_submissions_student ON submissions(student_uid);
@@ -447,6 +654,15 @@ export class SQLiteStorage {
       CREATE INDEX IF NOT EXISTS idx_email_templates_uni ON university_email_templates(university_id);
       CREATE INDEX IF NOT EXISTS idx_security_events_created ON security_events(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_uploaded_files_owner ON uploaded_files(owner_uid);
+      CREATE INDEX IF NOT EXISTS idx_ig_posts_owner_acc ON instagram_posts(owner_uid, account_id, status);
+      CREATE INDEX IF NOT EXISTS idx_ig_posts_sched ON instagram_posts(status, scheduled_for, next_retry_at);
+      CREATE INDEX IF NOT EXISTS idx_ig_comments_acc ON instagram_comments(owner_uid, account_id, status);
+      CREATE INDEX IF NOT EXISTS idx_ig_comments_ig_id ON instagram_comments(ig_comment_id);
+      CREATE INDEX IF NOT EXISTS idx_ig_convs_acc ON instagram_conversations(owner_uid, account_id, last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_ig_msgs_conv ON instagram_messages(conversation_id, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_ig_insights_acc_date ON account_insights_snapshots(account_id, date DESC);
+      CREATE INDEX IF NOT EXISTS idx_workspace_notif_uid ON workspace_notifications(recipient_uid, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_oauth_states_exp ON oauth_states(expires_at);
     `);
   }
 
@@ -652,13 +868,27 @@ export class SQLiteStorage {
             webhookSecret: '',
             resendApiKey: ''
           }
+        },
+        {
+          id: 'meta_instagram',
+          name: 'Meta / Instagram Graph API',
+          category: 'Social Publishing & Insights',
+          status: 'NOT_CONFIGURED',
+          configured: false,
+          lastVerifiedAt: null,
+          details: 'Official Meta OAuth 2.0 & Instagram Graph API integration for Business/Creator accounts, content publishing, comments, DMs, webhooks, and insights.',
+          keys: {
+            appId: '',
+            appSecret: '',
+            webhookVerifyToken: '',
+            graphApiVersion: 'v21.0'
+          }
         }
       ];
       const legacyInts = readLegacy<{ integrations: IntegrationConfig[] }>('integrations.json', { integrations: defaultIntegrations });
       const rawSeedList = (legacyInts.integrations && legacyInts.integrations.length > 0)
         ? legacyInts.integrations
         : defaultIntegrations;
-      const seedList = rawSeedList.filter(i => i.id !== 'meta_instagram');
       const insertInt = this.db.prepare(`
         INSERT OR IGNORE INTO integrations (
           id, name, category, status, configured, last_verified_at, details, keys_json
@@ -678,11 +908,29 @@ export class SQLiteStorage {
           );
         }
       });
-      trans(seedList);
+      trans(rawSeedList);
     }
 
-    // Ensure obsolete Meta Instagram integration requirement is removed from existing databases
-    this.db.prepare("DELETE FROM integrations WHERE id = 'meta_instagram'").run();
+    // Ensure Meta / Instagram Graph API integration row exists on existing databases
+    this.db.prepare(`
+      INSERT OR IGNORE INTO integrations (
+        id, name, category, status, configured, last_verified_at, details, keys_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'meta_instagram',
+      'Meta / Instagram Graph API',
+      'Social Publishing & Insights',
+      'NOT_CONFIGURED',
+      0,
+      null,
+      'Official Meta OAuth 2.0 & Instagram Graph API integration for Business/Creator accounts, content publishing, comments, DMs, webhooks, and insights.',
+      JSON.stringify({
+        appId: '',
+        appSecret: '',
+        webhookVerifyToken: '',
+        graphApiVersion: 'v21.0'
+      })
+    );
 
     // 7. Migrate Audit Logs
     const auditCount = (this.db.prepare('SELECT count(*) as c FROM audit_logs').get() as { c: number }).c;
@@ -786,7 +1034,7 @@ export class SQLiteStorage {
   }
 
   public updateAdminPassword(id: string, hash: string, salt: string): void {
-    this.db.prepare('UPDATE admins SET password_hash = ?, salt = ?, password_updated_at = ? WHERE id = ?')
+    this.db.prepare('UPDATE admins SET password_hash = ?, salt = ?, password_updated_at = ?, failed_login_count = 0, locked_until = NULL WHERE id = ?')
       .run(hash, salt, new Date().toISOString(), id);
   }
 
@@ -1062,15 +1310,21 @@ export class SQLiteStorage {
   // --- CAMPUSES ---
   public getAllCampuses(): University[] {
     const rows = this.db.prepare('SELECT raw_json FROM campuses ORDER BY name ASC').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as University);
+    return rows
+      .map(r => this.safeParseJson<University>(r.raw_json, 'campuses.raw_json'))
+      .filter((u): u is University => Boolean(u));
   }
 
   public getCampusBySlug(slug: string): University | undefined {
     if (!slug) return undefined;
     const norm = slug.toLowerCase().trim().replace(/^@/, '').replace(/^\/ig\//, '');
-    const row = this.db.prepare('SELECT raw_json FROM campuses WHERE lower(slug) = ? OR id = ?').get(norm, `uni_${norm.replace(/-/g, '_')}`) as { raw_json: string } | undefined;
+    const underscoreId = `uni_${norm.replace(/-/g, '_')}`;
+    const compactId = `uni_${norm.replace(/[^a-z0-9]/g, '')}`;
+    const row = this.db
+      .prepare('SELECT raw_json FROM campuses WHERE lower(slug) = ? OR id = ? OR id = ? LIMIT 1')
+      .get(norm, underscoreId, compactId) as { raw_json: string } | undefined;
     if (row) {
-      return JSON.parse(row.raw_json) as University;
+      return this.safeParseJson<University>(row.raw_json, 'campuses.raw_json') || undefined;
     }
     return undefined;
   }
@@ -1078,7 +1332,7 @@ export class SQLiteStorage {
   public getCampusById(id: string): University | undefined {
     const row = this.db.prepare('SELECT raw_json FROM campuses WHERE id = ?').get(id) as { raw_json: string } | undefined;
     if (row) {
-      return JSON.parse(row.raw_json) as University;
+      return this.safeParseJson<University>(row.raw_json, 'campuses.raw_json') || undefined;
     }
     return undefined;
   }
@@ -1132,13 +1386,15 @@ export class SQLiteStorage {
   // --- SUBMISSIONS ---
   public getAllSubmissions(): FeaturedSubmission[] {
     const rows = this.db.prepare('SELECT raw_json FROM submissions ORDER BY submitted_at DESC').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as FeaturedSubmission);
+    return rows
+      .map(r => this.safeParseJson<FeaturedSubmission>(r.raw_json, 'submissions.raw_json'))
+      .filter((s): s is FeaturedSubmission => Boolean(s));
   }
 
   public getSubmissionById(id: string): FeaturedSubmission | undefined {
     const row = this.db.prepare('SELECT raw_json FROM submissions WHERE id = ?').get(id) as { raw_json: string } | undefined;
     if (row) {
-      return JSON.parse(row.raw_json) as FeaturedSubmission;
+      return this.safeParseJson<FeaturedSubmission>(row.raw_json, 'submissions.raw_json') || undefined;
     }
     return undefined;
   }
@@ -1220,7 +1476,9 @@ export class SQLiteStorage {
   // --- PAYMENTS ---
   public getAllPayments(): PaymentRecord[] {
     const rows = this.db.prepare('SELECT raw_json FROM payments ORDER BY created_at DESC').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as PaymentRecord);
+    return rows
+      .map(r => this.safeParseJson<PaymentRecord>(r.raw_json, 'payments.raw_json'))
+      .filter((p): p is PaymentRecord => Boolean(p));
   }
 
   public recordPayment(raw: Partial<PaymentRecord> | any): PaymentRecord {
@@ -1287,7 +1545,9 @@ export class SQLiteStorage {
   // --- REGISTERED USERS ---
   public getAllUsers(): User[] {
     const rows = this.db.prepare('SELECT raw_json FROM users ORDER BY created_at DESC').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as User);
+    return rows
+      .map(r => this.safeParseJson<User>(r.raw_json, 'users.raw_json'))
+      .filter((u): u is User => Boolean(u));
   }
 
   public getUserByEmail(email: string): (User & { passwordHash?: string; passwordSalt?: string }) | null {
@@ -1387,31 +1647,86 @@ export class SQLiteStorage {
     return true;
   }
 
-  // --- INSTAGRAM ACCOUNTS ---
-  public getAllInstagramAccounts(): InstagramAccount[] {
-    const rows = this.db.prepare('SELECT raw_json FROM instagram_accounts ORDER BY connected_at DESC').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as InstagramAccount);
+  // --- INSTAGRAM ACCOUNTS (Encrypted OAuth tokens at rest, sanitized responses) ---
+  private sanitizeInstagramAccount(acc: InstagramAccount): InstagramAccount {
+    const copy: any = { ...acc };
+    delete copy.accessToken;
+    delete copy.access_token_enc;
+    delete copy.refreshToken;
+    return copy as InstagramAccount;
   }
 
-  public upsertInstagramAccount(acc: InstagramAccount): InstagramAccount {
+  public getAllInstagramAccounts(ownerUid?: string): InstagramAccount[] {
+    const rows = ownerUid
+      ? (this.db
+          .prepare('SELECT raw_json FROM instagram_accounts WHERE owner_uid = ? ORDER BY connected_at DESC')
+          .all(ownerUid) as { raw_json: string }[])
+      : (this.db
+          .prepare('SELECT raw_json FROM instagram_accounts ORDER BY connected_at DESC')
+          .all() as { raw_json: string }[]);
+    return rows
+      .map(r => this.safeParseJson<InstagramAccount>(r.raw_json, 'instagram_accounts.raw_json'))
+      .filter((a): a is InstagramAccount => Boolean(a))
+      .map(a => this.sanitizeInstagramAccount(a));
+  }
+
+  public getInstagramAccountById(id: string): InstagramAccount | null {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT raw_json FROM instagram_accounts WHERE id = ?').get(id) as { raw_json: string } | undefined;
+    if (!row) return null;
+    const parsed = this.safeParseJson<InstagramAccount>(row.raw_json, 'instagram_accounts.raw_json');
+    return parsed ? this.sanitizeInstagramAccount(parsed) : null;
+  }
+
+  public getInstagramAccountToken(id: string): string | null {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT access_token_enc FROM instagram_accounts WHERE id = ?').get(id) as { access_token_enc?: string } | undefined;
+    if (!row?.access_token_enc) return null;
+    const dec = decryptSecret(row.access_token_enc);
+    return dec || null;
+  }
+
+  public upsertInstagramAccount(acc: InstagramAccount, accessTokenPlain?: string | null): InstagramAccount {
+    const sanitized = this.sanitizeInstagramAccount(acc);
+    let tokenEnc: string | null = null;
+    if (typeof accessTokenPlain === 'string') {
+      tokenEnc = accessTokenPlain.trim() ? encryptSecret(accessTokenPlain.trim()) : null;
+    } else if (accessTokenPlain === null) {
+      tokenEnc = null;
+    } else {
+      const existing = this.db
+        .prepare('SELECT access_token_enc FROM instagram_accounts WHERE id = ?')
+        .get(sanitized.id) as { access_token_enc?: string } | undefined;
+      tokenEnc = existing?.access_token_enc || null;
+    }
+
     this.db.prepare(`
       INSERT OR REPLACE INTO instagram_accounts (
-        id, username, university_id, university_name, status,
-        connected_at, follower_count, profile_picture_url, raw_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, owner_uid, ig_user_id, page_id, username, university_id, university_name,
+        status, auth_mode, access_token_enc, token_expires_at, last_synced_at,
+        sync_error, permissions_json, connected_at, follower_count, profile_picture_url, raw_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      acc.id,
-      acc.username,
-      (acc as any).universityId || null,
-      (acc as any).universityName || null,
-      acc.status || 'CONNECTED',
-      acc.connectedAt || new Date().toISOString(),
-      acc.followersCount || 0,
-      acc.profilePictureUrl || null,
-      JSON.stringify(acc)
+      sanitized.id,
+      sanitized.ownerUid || null,
+      sanitized.igUserId || null,
+      sanitized.pageId || null,
+      sanitized.username,
+      sanitized.universityId || null,
+      sanitized.universityName || null,
+      sanitized.status || 'CONNECTED',
+      sanitized.authMode || 'META_OAUTH',
+      tokenEnc,
+      sanitized.tokenExpiresAt || null,
+      sanitized.lastSyncedAt || null,
+      sanitized.syncError || null,
+      JSON.stringify(sanitized.permissions || []),
+      sanitized.connectedAt || new Date().toISOString(),
+      typeof sanitized.followersCount === 'number' ? sanitized.followersCount : null,
+      sanitized.profilePictureUrl || null,
+      JSON.stringify(sanitized)
     );
-    this.backupToJson('instagram.json', this.getAllInstagramAccounts());
-    return acc;
+    return sanitized;
   }
 
   private static readonly INTEGRATION_SECRET_FIELDS = new Set([
@@ -1430,7 +1745,7 @@ export class SQLiteStorage {
   public getAllIntegrations(): IntegrationConfig[] {
     const rows = this.db.prepare('SELECT * FROM integrations').all() as any[];
     return rows.map(r => {
-      const rawKeys = JSON.parse(r.keys_json || '{}');
+      const rawKeys = this.safeParseJson<Record<string, unknown>>(r.keys_json || '{}', `integrations.${r.id}`) || {};
       const keys: Record<string, string> = {};
       for (const [k, v] of Object.entries(rawKeys)) {
         keys[k] = typeof v === 'string' && SQLiteStorage.INTEGRATION_SECRET_FIELDS.has(k)
@@ -1523,6 +1838,24 @@ export class SQLiteStorage {
         }
       }
 
+      if (r.id === 'meta_instagram') {
+        const envAppId = (process.env.META_APP_ID || '').trim();
+        const envAppSecret = (process.env.META_APP_SECRET || '').trim();
+        const envVerifyToken = (process.env.META_WEBHOOK_VERIFY_TOKEN || '').trim();
+        const envGraphVersion = (process.env.META_GRAPH_API_VERSION || 'v21.0').trim();
+        if (envAppId && !keys.appId) keys.appId = envAppId;
+        if (envAppSecret && !keys.appSecret) keys.appSecret = envAppSecret;
+        if (envVerifyToken && !keys.webhookVerifyToken) keys.webhookVerifyToken = envVerifyToken;
+        if (!keys.graphApiVersion) keys.graphApiVersion = envGraphVersion;
+        if (keys.appId && keys.appSecret) {
+          configured = true;
+          if (status === 'NOT_CONFIGURED') status = 'CONNECTED';
+        } else {
+          configured = false;
+          if (status === 'CONNECTED') status = 'NOT_CONFIGURED';
+        }
+      }
+
       return {
         id: r.id,
         name: r.name,
@@ -1574,7 +1907,9 @@ export class SQLiteStorage {
   // --- EMAIL LOGS ---
   public getAllEmailLogs(): EmailDeliveryLog[] {
     const rows = this.db.prepare('SELECT raw_json FROM email_logs ORDER BY sent_at DESC LIMIT 500').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as EmailDeliveryLog);
+    return rows
+      .map(r => this.safeParseJson<EmailDeliveryLog>(r.raw_json, 'email_logs.raw_json'))
+      .filter((l): l is EmailDeliveryLog => Boolean(l));
   }
 
   public insertEmailLog(log: EmailDeliveryLog): EmailDeliveryLog {
@@ -1830,7 +2165,9 @@ export class SQLiteStorage {
   // --- UNIVERSITY EMAIL IDENTITIES ---
   public getAllUniversityEmailIdentities(): UniversityEmailIdentity[] {
     const rows = this.db.prepare('SELECT raw_json FROM university_email_identities ORDER BY university_name ASC').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as UniversityEmailIdentity);
+    return rows
+      .map(r => this.safeParseJson<UniversityEmailIdentity>(r.raw_json, 'university_email_identities.raw_json'))
+      .filter((i): i is UniversityEmailIdentity => Boolean(i));
   }
 
   public getUniversityEmailIdentity(uniId: string): UniversityEmailIdentity | null {
@@ -1878,7 +2215,9 @@ export class SQLiteStorage {
   // --- UNIVERSITY EMAIL TEMPLATES ---
   public getUniversityEmailTemplates(uniId: string): UniversityEmailTemplate[] {
     const rows = this.db.prepare('SELECT raw_json FROM university_email_templates WHERE university_id = ?').all(uniId) as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as UniversityEmailTemplate);
+    return rows
+      .map(r => this.safeParseJson<UniversityEmailTemplate>(r.raw_json, 'university_email_templates.raw_json'))
+      .filter((t): t is UniversityEmailTemplate => Boolean(t));
   }
 
   public getUniversityEmailTemplate(uniId: string, eventType: string): UniversityEmailTemplate | null {
@@ -1976,7 +2315,9 @@ export class SQLiteStorage {
   // --- AUDIT LOGS (HMAC hash-chained for tamper detection) ---
   public getAllAuditLogs(): AuditLogItem[] {
     const rows = this.db.prepare('SELECT raw_json FROM audit_logs ORDER BY timestamp DESC LIMIT 500').all() as { raw_json: string }[];
-    return rows.map(r => JSON.parse(r.raw_json) as AuditLogItem);
+    return rows
+      .map(r => this.safeParseJson<AuditLogItem>(r.raw_json, 'audit_logs.raw_json'))
+      .filter((a): a is AuditLogItem => Boolean(a));
   }
 
   public insertAuditLog(log: AuditLogItem): AuditLogItem {
@@ -2052,6 +2393,636 @@ export class SQLiteStorage {
     }
 
     return { valid: true, total: rows.length, chainedCount };
+  }
+
+  // --- OAUTH STATES (CSRF & Single-use Verification) ---
+  public createOAuthState(rec: {
+    stateHash: string;
+    ownerUid: string;
+    universityId?: string;
+    universityName?: string;
+    redirectOrigin: string;
+    expiresAt: string;
+  }): void {
+    this.db.prepare('DELETE FROM oauth_states WHERE expires_at < ?').run(new Date().toISOString());
+    this.db.prepare(`
+      INSERT INTO oauth_states (state_hash, owner_uid, university_id, university_name, redirect_origin, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      rec.stateHash,
+      rec.ownerUid,
+      rec.universityId || null,
+      rec.universityName || null,
+      rec.redirectOrigin,
+      rec.expiresAt,
+      new Date().toISOString()
+    );
+  }
+
+  public consumeOAuthState(stateHash: string): {
+    ownerUid: string;
+    universityId?: string;
+    universityName?: string;
+    redirectOrigin: string;
+  } | null {
+    if (!stateHash) return null;
+    const consumeTx = this.db.transaction(() => {
+      const row = this.db.prepare('SELECT * FROM oauth_states WHERE state_hash = ?').get(stateHash) as any;
+      if (!row) return null;
+      this.db.prepare('DELETE FROM oauth_states WHERE state_hash = ?').run(stateHash);
+      if (new Date(row.expires_at).getTime() < Date.now()) {
+        return null;
+      }
+      return {
+        ownerUid: String(row.owner_uid),
+        universityId: row.university_id ? String(row.university_id) : undefined,
+        universityName: row.university_name ? String(row.university_name) : undefined,
+        redirectOrigin: String(row.redirect_origin)
+      };
+    });
+    return consumeTx();
+  }
+
+  // --- INSTAGRAM POSTS ---
+  private mapPostRow(r: any): InstagramPost {
+    const mediaUrls = this.safeParseJson<string[]>(r.media_urls_json, 'instagram_posts.media_urls_json') || [];
+    const metrics = this.safeParseJson<InstagramPost['metrics']>(r.metrics_json, 'instagram_posts.metrics_json') || undefined;
+    return {
+      id: r.id,
+      ownerUid: r.owner_uid,
+      accountId: r.account_id,
+      accountUsername: r.account_username,
+      igMediaId: r.ig_media_id || undefined,
+      igPermalink: r.ig_permalink || undefined,
+      mediaType: r.media_type,
+      mediaUrls,
+      caption: r.caption,
+      hashtags: r.hashtags || undefined,
+      status: r.status,
+      scheduledFor: r.scheduled_for || undefined,
+      publishedAt: r.published_at || undefined,
+      retryCount: Number(r.retry_count || 0),
+      nextRetryAt: r.next_retry_at || undefined,
+      idempotencyKey: r.idempotency_key || undefined,
+      failureReason: r.failure_reason || undefined,
+      metrics,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at || undefined
+    };
+  }
+
+  public getInstagramPosts(opts: { ownerUid?: string; accountId?: string; status?: string } = {}): InstagramPost[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (opts.ownerUid) {
+      clauses.push('owner_uid = ?');
+      params.push(opts.ownerUid);
+    }
+    if (opts.accountId && opts.accountId !== 'ALL') {
+      clauses.push('account_id = ?');
+      params.push(opts.accountId);
+    }
+    if (opts.status) {
+      clauses.push('status = ?');
+      params.push(opts.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM instagram_posts ${where} ORDER BY created_at DESC`).all(...params) as any[];
+    return rows.map(r => this.mapPostRow(r));
+  }
+
+  public getInstagramPostById(id: string): InstagramPost | null {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT * FROM instagram_posts WHERE id = ?').get(id) as any;
+    return row ? this.mapPostRow(row) : null;
+  }
+
+  public upsertInstagramPost(post: InstagramPost): InstagramPost {
+    const now = new Date().toISOString();
+    const updated: InstagramPost = {
+      ...post,
+      createdAt: post.createdAt || now,
+      updatedAt: now
+    };
+    this.db.prepare(`
+      INSERT OR REPLACE INTO instagram_posts (
+        id, owner_uid, account_id, account_username, ig_media_id, ig_permalink,
+        media_type, media_urls_json, caption, hashtags, status,
+        scheduled_for, published_at, retry_count, next_retry_at,
+        idempotency_key, failure_reason, metrics_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      updated.id,
+      updated.ownerUid || '',
+      updated.accountId,
+      updated.accountUsername,
+      updated.igMediaId || null,
+      updated.igPermalink || null,
+      updated.mediaType,
+      JSON.stringify(updated.mediaUrls || []),
+      updated.caption,
+      updated.hashtags || null,
+      updated.status,
+      updated.scheduledFor || null,
+      updated.publishedAt || null,
+      updated.retryCount || 0,
+      updated.nextRetryAt || null,
+      updated.idempotencyKey || null,
+      updated.failureReason || null,
+      updated.metrics ? JSON.stringify(updated.metrics) : null,
+      updated.createdAt,
+      updated.updatedAt
+    );
+    return updated;
+  }
+
+  public deleteInstagramPost(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM instagram_posts WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  public claimDueScheduledPosts(nowIso: string, limit = 10): InstagramPost[] {
+    const tx = this.db.transaction(() => {
+      const dueRows = this.db.prepare(`
+        SELECT * FROM instagram_posts
+        WHERE status = 'SCHEDULED'
+          AND scheduled_for IS NOT NULL
+          AND scheduled_for <= ?
+          AND (next_retry_at IS NULL OR next_retry_at <= ?)
+        ORDER BY scheduled_for ASC
+        LIMIT ?
+      `).all(nowIso, nowIso, limit) as any[];
+      if (dueRows.length === 0) return [];
+      const updateStmt = this.db.prepare(`
+        UPDATE instagram_posts SET status = 'PUBLISHING', updated_at = ? WHERE id = ? AND status = 'SCHEDULED'
+      `);
+      const claimed: InstagramPost[] = [];
+      for (const r of dueRows) {
+        const res = updateStmt.run(nowIso, r.id);
+        if (res.changes > 0) {
+          claimed.push({ ...this.mapPostRow(r), status: 'PUBLISHING', updatedAt: nowIso });
+        }
+      }
+      return claimed;
+    });
+    return tx();
+  }
+
+  // --- INSTAGRAM COMMENTS ---
+  private mapCommentRow(r: any): Comment {
+    return {
+      id: r.id,
+      ownerUid: r.owner_uid,
+      accountId: r.account_id,
+      postId: r.post_id || r.ig_media_id || '',
+      igCommentId: r.ig_comment_id || undefined,
+      igMediaId: r.ig_media_id || undefined,
+      postPermalink: r.post_permalink || undefined,
+      postThumbnail: r.post_thumbnail || '',
+      fromUsername: r.from_username,
+      text: r.text,
+      timestamp: r.created_at,
+      status: r.status,
+      replies: this.safeParseJson(r.replies_json, 'instagram_comments.replies_json') || []
+    };
+  }
+
+  public getInstagramComments(opts: { ownerUid?: string; accountId?: string } = {}): Comment[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (opts.ownerUid) {
+      clauses.push('owner_uid = ?');
+      params.push(opts.ownerUid);
+    }
+    if (opts.accountId && opts.accountId !== 'ALL') {
+      clauses.push('account_id = ?');
+      params.push(opts.accountId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM instagram_comments ${where} ORDER BY created_at DESC`).all(...params) as any[];
+    return rows.map(r => this.mapCommentRow(r));
+  }
+
+  public getInstagramCommentById(id: string): Comment | null {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT * FROM instagram_comments WHERE id = ? OR ig_comment_id = ?').get(id, id) as any;
+    return row ? this.mapCommentRow(row) : null;
+  }
+
+  public upsertInstagramComment(comment: Comment): Comment {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT OR REPLACE INTO instagram_comments (
+        id, owner_uid, account_id, post_id, ig_comment_id, ig_media_id,
+        post_permalink, post_thumbnail, from_username, text, status,
+        replies_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      comment.id,
+      comment.ownerUid || '',
+      comment.accountId,
+      comment.postId || null,
+      comment.igCommentId || null,
+      comment.igMediaId || null,
+      comment.postPermalink || null,
+      comment.postThumbnail || '',
+      comment.fromUsername,
+      comment.text,
+      comment.status,
+      JSON.stringify(comment.replies || []),
+      comment.timestamp || now,
+      now
+    );
+    return comment;
+  }
+
+  public deleteInstagramComment(id: string): boolean {
+    const res = this.db.prepare('DELETE FROM instagram_comments WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+
+  // --- INSTAGRAM CONVERSATIONS & MESSAGES ---
+  private mapConversationRow(r: any): Conversation {
+    const msgRows = this.db
+      .prepare('SELECT * FROM instagram_messages WHERE conversation_id = ? ORDER BY created_at ASC')
+      .all(r.id) as any[];
+    const messages: DirectMessage[] = msgRows.map(m => ({
+      id: m.id,
+      igMessageId: m.ig_message_id || undefined,
+      sender: m.sender,
+      text: m.text,
+      attachments: this.safeParseJson(m.attachments_json, 'instagram_messages.attachments_json') || undefined,
+      status: m.status || 'SENT',
+      errorMessage: m.error_message || undefined,
+      timestamp: m.created_at,
+      read: Boolean(m.read)
+    }));
+
+    return {
+      id: r.id,
+      ownerUid: r.owner_uid,
+      accountId: r.account_id,
+      igThreadId: r.ig_thread_id || undefined,
+      recipientIgId: r.recipient_ig_id || undefined,
+      customerUsername: r.customer_username,
+      customerDisplayName: r.customer_display_name || undefined,
+      customerAvatar: r.customer_avatar || '',
+      lastMessage: r.last_message || '',
+      lastMessageAt: r.last_message_at,
+      lastCustomerMessageAt: r.last_customer_message_at || undefined,
+      unreadCount: Number(r.unread_count || 0),
+      isImportant: Boolean(r.is_important),
+      isArchived: Boolean(r.is_archived),
+      messages
+    };
+  }
+
+  public getInstagramConversations(opts: { ownerUid?: string; accountId?: string } = {}): Conversation[] {
+    const clauses: string[] = [];
+    const params: any[] = [];
+    if (opts.ownerUid) {
+      clauses.push('owner_uid = ?');
+      params.push(opts.ownerUid);
+    }
+    if (opts.accountId && opts.accountId !== 'ALL') {
+      clauses.push('account_id = ?');
+      params.push(opts.accountId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`SELECT * FROM instagram_conversations ${where} ORDER BY last_message_at DESC`).all(...params) as any[];
+    return rows.map(r => this.mapConversationRow(r));
+  }
+
+  public getInstagramConversationById(id: string): Conversation | null {
+    if (!id) return null;
+    const row = this.db.prepare('SELECT * FROM instagram_conversations WHERE id = ?').get(id) as any;
+    return row ? this.mapConversationRow(row) : null;
+  }
+
+  public findInstagramConversation(accountId: string, igThreadIdOrSender: string): Conversation | null {
+    if (!accountId || !igThreadIdOrSender) return null;
+    const row = this.db
+      .prepare('SELECT * FROM instagram_conversations WHERE account_id = ? AND (ig_thread_id = ? OR recipient_ig_id = ? OR customer_username = ?)')
+      .get(accountId, igThreadIdOrSender, igThreadIdOrSender, igThreadIdOrSender) as any;
+    return row ? this.mapConversationRow(row) : null;
+  }
+
+  public upsertInstagramConversation(conv: Omit<Conversation, 'messages'> & { messages?: DirectMessage[] }): Conversation {
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`
+        INSERT OR REPLACE INTO instagram_conversations (
+          id, owner_uid, account_id, ig_thread_id, recipient_ig_id, customer_username,
+          customer_display_name, customer_avatar, last_message, last_message_at,
+          last_customer_message_at, unread_count, is_important, is_archived, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        conv.id,
+        conv.ownerUid || '',
+        conv.accountId,
+        conv.igThreadId || null,
+        conv.recipientIgId || null,
+        conv.customerUsername,
+        conv.customerDisplayName || null,
+        conv.customerAvatar || '',
+        conv.lastMessage || '',
+        conv.lastMessageAt || new Date().toISOString(),
+        conv.lastCustomerMessageAt || null,
+        conv.unreadCount || 0,
+        conv.isImportant ? 1 : 0,
+        conv.isArchived ? 1 : 0,
+        JSON.stringify({ id: conv.id, customerUsername: conv.customerUsername })
+      );
+
+      if (conv.messages && conv.messages.length > 0) {
+        const msgStmt = this.db.prepare(`
+          INSERT OR IGNORE INTO instagram_messages (
+            id, conversation_id, ig_message_id, sender, text, attachments_json, status, error_message, read, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const m of conv.messages) {
+          msgStmt.run(
+            m.id,
+            conv.id,
+            m.igMessageId || null,
+            m.sender,
+            m.text,
+            m.attachments ? JSON.stringify(m.attachments) : null,
+            m.status || 'SENT',
+            m.errorMessage || null,
+            m.read ? 1 : 0,
+            m.timestamp
+          );
+        }
+      }
+    });
+    tx();
+    return this.getInstagramConversationById(conv.id)!;
+  }
+
+  public insertInstagramMessage(
+    convId: string,
+    msg: DirectMessage,
+    opts?: { updateConversation?: boolean; isCustomerIncoming?: boolean }
+  ): DirectMessage | null {
+    // Deduplicate by igMessageId when present
+    if (msg.igMessageId) {
+      const dup = this.db
+        .prepare('SELECT id FROM instagram_messages WHERE conversation_id = ? AND ig_message_id = ?')
+        .get(convId, msg.igMessageId) as { id: string } | undefined;
+      if (dup) return null;
+    }
+
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`
+        INSERT OR REPLACE INTO instagram_messages (
+          id, conversation_id, ig_message_id, sender, text, attachments_json, status, error_message, read, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        msg.id,
+        convId,
+        msg.igMessageId || null,
+        msg.sender,
+        msg.text,
+        msg.attachments ? JSON.stringify(msg.attachments) : null,
+        msg.status || 'SENT',
+        msg.errorMessage || null,
+        msg.read ? 1 : 0,
+        msg.timestamp
+      );
+
+      if (opts?.updateConversation !== false) {
+        const conv = this.db.prepare('SELECT unread_count, last_customer_message_at FROM instagram_conversations WHERE id = ?').get(convId) as any;
+        if (conv) {
+          const preview = msg.text || (msg.attachments?.length ? '[Attachment]' : '');
+          const nextUnread = opts?.isCustomerIncoming ? Number(conv.unread_count || 0) + 1 : Number(conv.unread_count || 0);
+          const nextCustomerTs = opts?.isCustomerIncoming ? msg.timestamp : conv.last_customer_message_at;
+          if (msg.status !== 'FAILED') {
+            this.db.prepare(`
+              UPDATE instagram_conversations
+              SET last_message = ?, last_message_at = ?, last_customer_message_at = ?, unread_count = ?
+              WHERE id = ?
+            `).run(preview, msg.timestamp, nextCustomerTs || null, nextUnread, convId);
+          }
+        }
+      }
+    });
+    tx();
+    return msg;
+  }
+
+  public markConversationRead(convId: string): boolean {
+    const tx = this.db.transaction(() => {
+      this.db.prepare('UPDATE instagram_conversations SET unread_count = 0 WHERE id = ?').run(convId);
+      this.db.prepare('UPDATE instagram_messages SET read = 1 WHERE conversation_id = ?').run(convId);
+    });
+    tx();
+    return true;
+  }
+
+  public updateConversationFlags(convId: string, flags: { isImportant?: boolean; isArchived?: boolean }): Conversation | null {
+    if (typeof flags.isImportant === 'boolean') {
+      this.db.prepare('UPDATE instagram_conversations SET is_important = ? WHERE id = ?').run(flags.isImportant ? 1 : 0, convId);
+    }
+    if (typeof flags.isArchived === 'boolean') {
+      this.db.prepare('UPDATE instagram_conversations SET is_archived = ? WHERE id = ?').run(flags.isArchived ? 1 : 0, convId);
+    }
+    return this.getInstagramConversationById(convId);
+  }
+
+  // --- ACCOUNT INSIGHTS SNAPSHOTS ---
+  public upsertInsightsSnapshot(
+    snap: InsightsSnapshotPoint & { ownerUid: string; raw?: Record<string, unknown> }
+  ): InsightsSnapshotPoint {
+    const id = `snap_${snap.accountId}_${snap.date}`;
+    const updatedAt = new Date().toISOString();
+    this.db.prepare(`
+      INSERT OR REPLACE INTO account_insights_snapshots (
+        id, owner_uid, account_id, date, followers_count, reach, impressions,
+        profile_views, accounts_engaged, interactions, hourly_activity_json, raw_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      snap.ownerUid,
+      snap.accountId,
+      snap.date,
+      snap.followersCount ?? null,
+      snap.reach ?? null,
+      snap.impressions ?? null,
+      snap.profileViews ?? null,
+      snap.accountsEngaged ?? null,
+      snap.interactions ?? null,
+      snap.hourlyActivity ? JSON.stringify(snap.hourlyActivity) : null,
+      JSON.stringify(snap.raw || {}),
+      updatedAt
+    );
+    return {
+      date: snap.date,
+      accountId: snap.accountId,
+      followersCount: snap.followersCount,
+      reach: snap.reach,
+      impressions: snap.impressions,
+      profileViews: snap.profileViews,
+      accountsEngaged: snap.accountsEngaged,
+      interactions: snap.interactions,
+      hourlyActivity: snap.hourlyActivity
+    };
+  }
+
+  public getInsightsSnapshots(accountId: string, days?: number): InsightsSnapshotPoint[] {
+    const cutoff = days && days > 0
+      ? new Date(Date.now() - days * 86400000).toISOString().slice(0, 10)
+      : '1970-01-01';
+    const rows = this.db.prepare(`
+      SELECT * FROM account_insights_snapshots
+      WHERE account_id = ? AND date >= ?
+      ORDER BY date ASC
+    `).all(accountId, cutoff) as any[];
+
+    return rows.map(r => ({
+      date: r.date,
+      accountId: r.account_id,
+      followersCount: r.followers_count !== null ? Number(r.followers_count) : null,
+      reach: r.reach !== null ? Number(r.reach) : null,
+      impressions: r.impressions !== null ? Number(r.impressions) : null,
+      profileViews: r.profile_views !== null ? Number(r.profile_views) : null,
+      accountsEngaged: r.accounts_engaged !== null ? Number(r.accounts_engaged) : null,
+      interactions: r.interactions !== null ? Number(r.interactions) : null,
+      hourlyActivity: this.safeParseJson<number[]>(r.hourly_activity_json, 'account_insights_snapshots.hourly_activity_json') || undefined
+    }));
+  }
+
+  // --- WORKSPACE NOTIFICATIONS ---
+  public getNotifications(recipientUid: string, accountId?: string): NotificationItem[] {
+    const clauses = ['recipient_uid = ?'];
+    const params: any[] = [recipientUid];
+    if (accountId && accountId !== 'ALL') {
+      clauses.push('(account_id = ? OR account_id IS NULL)');
+      params.push(accountId);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM workspace_notifications WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT 200`)
+      .all(...params) as any[];
+    return rows.map(r => ({
+      id: r.id,
+      recipientUid: r.recipient_uid,
+      accountId: r.account_id || undefined,
+      type: r.type,
+      title: r.title,
+      message: r.message,
+      relatedId: r.related_id || undefined,
+      link: r.link || undefined,
+      read: Boolean(r.read),
+      createdAt: r.created_at
+    }));
+  }
+
+  public insertNotification(notif: NotificationItem & { recipientUid: string }): NotificationItem {
+    const createdAt = notif.createdAt || new Date().toISOString();
+    this.db.prepare(`
+      INSERT OR REPLACE INTO workspace_notifications (
+        id, recipient_uid, account_id, type, title, message, related_id, link, read, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      notif.id,
+      notif.recipientUid,
+      notif.accountId || null,
+      notif.type,
+      notif.title,
+      notif.message,
+      notif.relatedId || null,
+      notif.link || null,
+      notif.read ? 1 : 0,
+      createdAt
+    );
+    return { ...notif, createdAt };
+  }
+
+  public markNotificationRead(id: string, recipientUid: string): boolean {
+    const res = this.db
+      .prepare('UPDATE workspace_notifications SET read = 1 WHERE id = ? AND recipient_uid = ?')
+      .run(id, recipientUid);
+    return res.changes > 0;
+  }
+
+  public markAllNotificationsRead(recipientUid: string, accountId?: string): number {
+    if (accountId && accountId !== 'ALL') {
+      return this.db
+        .prepare('UPDATE workspace_notifications SET read = 1 WHERE recipient_uid = ? AND (account_id = ? OR account_id IS NULL)')
+        .run(recipientUid, accountId).changes;
+    }
+    return this.db
+      .prepare('UPDATE workspace_notifications SET read = 1 WHERE recipient_uid = ?')
+      .run(recipientUid).changes;
+  }
+
+  // --- USER PREFERENCES ---
+  public getUserPreferences(userId: string): UserPreferences {
+    const row = this.db.prepare('SELECT * FROM user_preferences WHERE user_id = ?').get(userId) as any;
+    if (!row) {
+      return {
+        userId,
+        accountAlerts: true,
+        publishingAlerts: true,
+        updatedAt: new Date().toISOString()
+      };
+    }
+    return {
+      userId: row.user_id,
+      accountAlerts: Boolean(row.account_alerts),
+      publishingAlerts: Boolean(row.publishing_alerts),
+      updatedAt: row.updated_at
+    };
+  }
+
+  public saveUserPreferences(userId: string, prefs: Partial<UserPreferences>): UserPreferences {
+    const current = this.getUserPreferences(userId);
+    const updated: UserPreferences = {
+      userId,
+      accountAlerts: typeof prefs.accountAlerts === 'boolean' ? prefs.accountAlerts : current.accountAlerts,
+      publishingAlerts: typeof prefs.publishingAlerts === 'boolean' ? prefs.publishingAlerts : current.publishingAlerts,
+      updatedAt: new Date().toISOString()
+    };
+    this.db.prepare(`
+      INSERT OR REPLACE INTO user_preferences (user_id, account_alerts, publishing_alerts, updated_at)
+      VALUES (?, ?, ?, ?)
+    `).run(userId, updated.accountAlerts ? 1 : 0, updated.publishingAlerts ? 1 : 0, updated.updatedAt);
+    return updated;
+  }
+
+  // --- WEBHOOK REPLAY GUARD ---
+  public recordWebhookEventIfNew(eventHash: string): boolean {
+    if (!eventHash) return false;
+    const cutoff = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+    this.db.prepare('DELETE FROM webhook_events_seen WHERE received_at < ?').run(cutoff);
+    const res = this.db
+      .prepare('INSERT OR IGNORE INTO webhook_events_seen (event_hash, received_at) VALUES (?, ?)')
+      .run(eventHash, new Date().toISOString());
+    return res.changes > 0;
+  }
+
+  // --- USER ACCOUNT CASCADE DELETE ---
+  public deleteUserCascade(userId: string): boolean {
+    if (!userId) return false;
+    const tx = this.db.transaction(() => {
+      const convRows = this.db
+        .prepare('SELECT id FROM instagram_conversations WHERE owner_uid = ?')
+        .all(userId) as { id: string }[];
+      for (const c of convRows) {
+        this.db.prepare('DELETE FROM instagram_messages WHERE conversation_id = ?').run(c.id);
+      }
+      this.db.prepare('DELETE FROM instagram_conversations WHERE owner_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM instagram_comments WHERE owner_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM instagram_posts WHERE owner_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM account_insights_snapshots WHERE owner_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM instagram_accounts WHERE owner_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM workspace_notifications WHERE recipient_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM oauth_states WHERE owner_uid = ?').run(userId);
+      this.db.prepare('DELETE FROM user_preferences WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(userId);
+      this.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+    });
+    tx();
+    return true;
   }
 
   // Dual-write snapshot backup to JSON file ONLY for non-sensitive public/operational collections

@@ -4,7 +4,9 @@ import net from 'node:net';
 import path from 'node:path';
 import type { Request } from 'express';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.CAMPUSCONNECT_DATA_DIR
+  ? path.resolve(process.env.CAMPUSCONNECT_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads_private');
 const MASTER_KEY_FILE = path.join(DATA_DIR, '.master.key');
 
@@ -561,8 +563,89 @@ export function validateAndStoreImageUpload(
   };
 }
 
+export interface StoredMediaUploadMetadata {
+  fileId: string;
+  ext: 'jpg' | 'png' | 'webp' | 'mp4';
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'video/mp4';
+  mediaKind: 'IMAGE' | 'VIDEO';
+  sizeBytes: number;
+  sha256: string;
+  absolutePath: string;
+}
+
+export function validateAndStoreMediaUpload(
+  dataUrl: string,
+  maxImageBytes = 8 * 1024 * 1024,
+  maxVideoBytes = 35 * 1024 * 1024
+): StoredMediaUploadMetadata {
+  if (typeof dataUrl !== 'string' || !dataUrl.trim()) {
+    throw new Error('Media payload is required.');
+  }
+
+  const trimmed = dataUrl.trim();
+  if (/^data:image\//i.test(trimmed)) {
+    const stored = validateAndStoreImageUpload(trimmed, maxImageBytes);
+    return {
+      ...stored,
+      mediaKind: 'IMAGE'
+    };
+  }
+
+  const videoMatch = trimmed.match(/^data:(video\/mp4);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!videoMatch) {
+    throw new Error('Only JPEG, PNG, WebP images (<=8 MB) and MP4 videos (<=35 MB) are permitted.');
+  }
+
+  const base64Body = videoMatch[2];
+  const estimatedBytes = Math.ceil((base64Body.length * 3) / 4);
+  if (estimatedBytes > maxVideoBytes + 1024) {
+    throw new Error(`Video exceeds maximum allowed size (${Math.round(maxVideoBytes / (1024 * 1024))} MB).`);
+  }
+
+  const buf = Buffer.from(base64Body, 'base64');
+  if (buf.length < 32 || buf.length > maxVideoBytes) {
+    throw new Error(`Video size (${buf.length} bytes) is outside permitted limits.`);
+  }
+
+  // Verify ISO Base Media File Format ("ftyp" box signature at byte offset 4)
+  const boxType = buf.subarray(4, 8).toString('ascii');
+  if (boxType !== 'ftyp') {
+    throw new Error('Video binary signature does not match MP4/ISO-BMFF container format.');
+  }
+
+  const headScan = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1').toLowerCase();
+  if (
+    headScan.includes('<script') ||
+    headScan.includes('<svg') ||
+    headScan.includes('<?php') ||
+    headScan.includes('<!doctype html') ||
+    headScan.includes('<html')
+  ) {
+    throw new Error('Suspicious embedded markup detected in media file.');
+  }
+
+  const fileId = `vid_${crypto.randomUUID().replace(/-/g, '')}`;
+  const filename = `${fileId}.mp4`;
+  const targetPath = path.resolve(UPLOADS_DIR, filename);
+  if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Invalid storage target path.');
+  }
+
+  fs.writeFileSync(targetPath, buf, { mode: 0o600 });
+
+  return {
+    fileId,
+    ext: 'mp4',
+    mimeType: 'video/mp4',
+    mediaKind: 'VIDEO',
+    sizeBytes: buf.length,
+    sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+    absolutePath: targetPath
+  };
+}
+
 export function resolvePrivateUploadPath(fileId: string, ext: string): string {
-  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(fileId) || !/^(jpg|png|webp)$/.test(ext)) {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(fileId) || !/^(jpg|png|webp|mp4)$/.test(ext)) {
     throw new Error('Invalid file identifier.');
   }
   const targetPath = path.resolve(UPLOADS_DIR, `${fileId}.${ext}`);

@@ -9,22 +9,45 @@ import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
 import { dbInstance, EmailDeliveryError } from './server/db';
 import type { AdminSession } from './server/db';
-import type { User, FeaturedSubmission } from './src/types';
+import { sqliteStorage } from './server/sqlite';
+import {
+  MetaApiError,
+  getMetaRuntimeConfig,
+  buildMetaOAuthUrl,
+  exchangeOAuthCodeForLongLivedToken,
+  fetchInstagramBusinessAccounts,
+  checkAndRefreshAccountHealth,
+  publishPostToMetaGraph,
+  syncCommentsFromMeta,
+  replyCommentOnMeta,
+  hideCommentOnMeta,
+  deleteCommentOnMeta,
+  syncConversationsFromMeta,
+  sendDirectMessageOnMeta,
+  syncInsightsFromMeta,
+  verifyMetaWebhookSignature,
+  processMetaWebhookPayload
+} from './server/metaService';
+import { startPostScheduler } from './server/scheduler';
+import type { User, FeaturedSubmission, InstagramPost } from './src/types';
 import {
   getNormalizedClientIp,
   validateAndStoreImageUpload,
+  validateAndStoreMediaUpload,
   resolvePrivateUploadPath,
   signFileAccessToken,
   verifyFileAccessToken,
   timingSafeEqualStr,
+  verifyPasswordConstantTime,
   validateSafeHttpUrl,
+  sha256Hex,
   escapeHtml
 } from './server/security';
 
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT) || 3000;
 
-const app = express();
+export const app = express();
 
 app.disable('x-powered-by');
 app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
@@ -41,7 +64,14 @@ const uploadJsonParser = express.json({
   limit: '25mb'
 });
 
+const mediaUploadJsonParser = express.json({
+  limit: '50mb'
+});
+
 app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/api/instagram/posts/upload') {
+    return mediaUploadJsonParser(req, res, next);
+  }
   if (req.path === '/api/uploads/photo' || req.path === '/api/submissions') {
     return uploadJsonParser(req, res, next);
   }
@@ -78,7 +108,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     ].join('; ')
   );
 
-  if (isProduction && (req.secure || req.headers['x-forwarded-proto'] === 'https')) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (isProduction && (req.secure || forwardedProto === 'https')) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
 
@@ -120,7 +151,8 @@ const CSRF_EXEMPT_PATHS = new Set([
   '/api/payments/webhook',
   '/api/webhooks/resend',
   '/api/webhooks/email',
-  '/api/email/webhook'
+  '/api/email/webhook',
+  '/api/webhooks/meta'
 ]);
 
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -134,12 +166,27 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
   const originHeader = req.headers.origin;
   const refererHeader = req.headers.referer;
-  const host = (req.headers['x-forwarded-host'] as string || req.get('host') || '').split(',')[0].trim().toLowerCase();
+
+  const normalizeHost = (rawHost?: string | null): string => {
+    if (!rawHost) return '';
+    return rawHost.split(',')[0].trim().toLowerCase().replace(/:(80|443)$/, '');
+  };
+
+  const allowedHosts = new Set<string>();
+  const xfh = normalizeHost(req.headers['x-forwarded-host'] as string | undefined);
+  const directHost = normalizeHost(req.get('host'));
+  if (xfh) allowedHosts.add(xfh);
+  if (directHost) allowedHosts.add(directHost);
+  if (process.env.APP_URL) {
+    try {
+      allowedHosts.add(normalizeHost(new URL(process.env.APP_URL.trim()).host));
+    } catch {}
+  }
 
   const parseOriginHost = (rawUrl?: string): string | null => {
     if (!rawUrl) return null;
     try {
-      return new URL(rawUrl).host.toLowerCase();
+      return normalizeHost(new URL(rawUrl).host);
     } catch {
       return null;
     }
@@ -147,11 +194,11 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 
   if (typeof originHeader === 'string' && originHeader.length > 0) {
     const reqHost = parseOriginHost(originHeader);
-    if (!reqHost || (host && reqHost !== host)) {
+    if (!reqHost || (allowedHosts.size > 0 && !allowedHosts.has(reqHost))) {
       dbInstance.logSecurityEvent(
         'HIGH',
         'CSRF_ORIGIN_BLOCKED',
-        `Blocked cross-origin ${method} ${req.path} from Origin=${originHeader} (expected host ${host})`,
+        `Blocked cross-origin ${method} ${req.path} from Origin=${originHeader} (allowed hosts: ${Array.from(allowedHosts).join(', ')})`,
         undefined,
         getNormalizedClientIp(req)
       );
@@ -162,7 +209,7 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     }
   } else if (typeof refererHeader === 'string' && refererHeader.length > 0) {
     const refHost = parseOriginHost(refererHeader);
-    if (!refHost || (host && refHost !== host)) {
+    if (!refHost || (allowedHosts.size > 0 && !allowedHosts.has(refHost))) {
       dbInstance.logSecurityEvent(
         'HIGH',
         'CSRF_REFERER_BLOCKED',
@@ -223,9 +270,10 @@ export interface AuthenticatedUserRequest extends Request {
 function getCookieSecurityFlags(req: Request) {
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
   const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   const isHttps = Boolean(
     req.secure ||
-    req.headers['x-forwarded-proto'] === 'https' ||
+    forwardedProto === 'https' ||
     origin.startsWith('https://') ||
     referer.startsWith('https://') ||
     isProduction
@@ -346,7 +394,8 @@ const getBaseUrl = (req: Request): string => {
   }
   const host = (req.headers['x-forwarded-host'] as string || req.get('host') || '').split(',')[0].trim();
   if (host) {
-    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'http';
+    const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : (req.protocol || 'http');
     return `${proto}://${host}`;
   }
   return 'https://campusconnect.app';
@@ -900,55 +949,878 @@ app.post('/api/admin/instagram/:id/disconnect', requireAdminAuth, (req: Authenti
   }
 });
 
-// Workspace Instagram routes (require authenticated student or admin, strict ownership isolation for non-admins)
-app.get('/api/instagram/accounts', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
-  const all = dbInstance.getInstagramAccounts() as any[];
-  if (req.admin) {
-    return res.json({ accounts: all });
+// Workspace Instagram & Meta Graph API routes (require authenticated user or admin, strict ownership isolation)
+function getActorContext(req: AuthenticatedUserRequest) {
+  const isAdmin = Boolean(req.admin);
+  const actorUid = req.admin?.adminId || req.user!.id;
+  const actorEmail = req.admin?.email || req.user?.email || 'user';
+  const actorRole: 'Admin' | 'Student' = isAdmin ? 'Admin' : 'Student';
+  return { isAdmin, actorUid, actorEmail, actorRole };
+}
+
+function signInternalMediaUrlsForExternalFetch(urls: string[]): string[] {
+  return urls.map(raw => {
+    if (!raw.startsWith('/api/files/')) return raw;
+    const basePart = raw.split('?')[0];
+    const fileId = basePart.replace('/api/files/', '').trim();
+    const signed = signFileAccessToken(fileId, 3600);
+    return `${basePart}?exp=${signed.exp}&sig=${signed.sig}`;
+  });
+}
+
+function getOwnedAccountOrError(accountId: string, req: AuthenticatedUserRequest, res: Response) {
+  const account = sqliteStorage.getInstagramAccountById(accountId);
+  if (!account) {
+    res.status(404).json({ error: 'NotFound', message: 'Instagram account not found.' });
+    return null;
   }
-  const scoped = all.filter(a => a.ownerUid && a.ownerUid === req.user!.id);
-  return res.json({ accounts: scoped });
+  if (!req.admin && account.ownerUid !== req.user?.id) {
+    res.status(403).json({ error: 'Forbidden', message: 'You do not have permission to access this Instagram account.' });
+    return null;
+  }
+  return account;
+}
+
+app.get('/api/instagram/oauth/config', (req: Request, res: Response) => {
+  const cfg = getMetaRuntimeConfig();
+  const callbackUrl = `${getBaseUrl(req)}/api/instagram/oauth/callback`;
+  const webhookUrl = `${getBaseUrl(req)}/api/webhooks/meta`;
+  return res.json({
+    configured: cfg.configured,
+    appId: cfg.configured ? cfg.appId : '',
+    hasAppSecret: cfg.hasAppSecret,
+    hasWebhookVerifyToken: cfg.hasWebhookVerifyToken,
+    graphApiVersion: cfg.graphApiVersion,
+    requiredScopes: cfg.requiredScopes,
+    callbackUrl,
+    webhookUrl
+  });
+});
+
+app.get('/api/instagram/oauth/url', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  try {
+    const cfg = getMetaRuntimeConfig();
+    const callbackUrl = `${getBaseUrl(req)}/api/instagram/oauth/callback`;
+    if (!cfg.configured) {
+      return res.status(503).json({
+        error: 'MetaOAuthNotConfigured',
+        message: 'Meta / Instagram OAuth requires META_APP_ID and META_APP_SECRET configured on your hosting environment or Admin Integrations.',
+        callbackUrl
+      });
+    }
+
+    const { actorUid } = getActorContext(req);
+    const stateRaw = crypto.randomBytes(24).toString('hex');
+    const stateHash = sha256Hex(stateRaw);
+    const universityId = typeof req.query.universityId === 'string' ? req.query.universityId.trim().slice(0, 80) : undefined;
+    const universityName = typeof req.query.universityName === 'string' ? req.query.universityName.trim().slice(0, 120) : undefined;
+
+    sqliteStorage.createOAuthState({
+      stateHash,
+      ownerUid: actorUid,
+      universityId,
+      universityName,
+      redirectOrigin: getBaseUrl(req),
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString()
+    });
+
+    const authUrl = buildMetaOAuthUrl({
+      callbackUrl,
+      stateToken: stateRaw
+    });
+
+    return res.json({ authUrl, callbackUrl });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({
+      error: 'OAuthInitFailed',
+      message: err?.message || 'Unable to generate Meta OAuth authorization URL.'
+    });
+  }
+});
+
+function renderOAuthPopupHtml(params: {
+  success: boolean;
+  targetOrigin: string;
+  accounts?: any[];
+  errorMessage?: string;
+}) {
+  const payload = JSON.stringify({
+    type: 'META_OAUTH_RESULT',
+    success: params.success,
+    accounts: params.accounts || [],
+    error: params.errorMessage || ''
+  });
+  const originSafe = JSON.stringify(params.targetOrigin || '*');
+  const heading = params.success ? 'Instagram Connected' : 'Authorization Failed';
+  const body = params.success
+    ? 'Your Instagram Business account has been connected. This window will close automatically.'
+    : escapeHtml(params.errorMessage || 'Could not complete Meta OAuth authorization.');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>${escapeHtml(heading)}</title></head>
+<body style="font-family:system-ui,-apple-system,sans-serif;padding:32px;text-align:center;color:#0f172a;background:#f8fafc;">
+  <h2 style="margin-bottom:8px;">${escapeHtml(heading)}</h2>
+  <p style="color:#475569;font-size:14px;">${body}</p>
+  <script>
+    (function() {
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage(${payload}, ${originSafe});
+        }
+      } catch (e) {}
+      setTimeout(function() { window.close(); }, ${params.success ? 700 : 2500});
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+app.get(['/api/instagram/oauth/callback', '/api/instagram/oauth/callback/'], async (req: Request, res: Response) => {
+  const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+  const codeParam = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+  const errorParam = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+  const errorDesc = typeof req.query.error_description === 'string' ? req.query.error_description.trim() : '';
+
+  const fallbackOrigin = getBaseUrl(req);
+  const stateRec = stateParam ? sqliteStorage.consumeOAuthState(sha256Hex(stateParam)) : null;
+
+  if (!stateRec) {
+    return res
+      .status(400)
+      .setHeader('Content-Type', 'text/html')
+      .send(renderOAuthPopupHtml({
+        success: false,
+        targetOrigin: fallbackOrigin,
+        errorMessage: 'Invalid or expired OAuth state token (CSRF check failed). Please retry authorization.'
+      }));
+  }
+
+  if (errorParam) {
+    return res
+      .status(400)
+      .setHeader('Content-Type', 'text/html')
+      .send(renderOAuthPopupHtml({
+        success: false,
+        targetOrigin: stateRec.redirectOrigin,
+        errorMessage: errorDesc || errorParam || 'Meta authorization was cancelled.'
+      }));
+  }
+
+  if (!codeParam) {
+    return res
+      .status(400)
+      .setHeader('Content-Type', 'text/html')
+      .send(renderOAuthPopupHtml({
+        success: false,
+        targetOrigin: stateRec.redirectOrigin,
+        errorMessage: 'Missing authorization code from Meta OAuth redirect.'
+      }));
+  }
+
+  try {
+    const callbackUrl = `${stateRec.redirectOrigin.replace(/\/+$/, '')}/api/instagram/oauth/callback`;
+    const tokenRes = await exchangeOAuthCodeForLongLivedToken({
+      code: codeParam,
+      callbackUrl
+    });
+
+    const discovered = await fetchInstagramBusinessAccounts(tokenRes.accessToken);
+    if (discovered.length === 0) {
+      return res
+        .status(400)
+        .setHeader('Content-Type', 'text/html')
+        .send(renderOAuthPopupHtml({
+          success: false,
+          targetOrigin: stateRec.redirectOrigin,
+          errorMessage: 'No Instagram Business or Creator account is linked to your authorized Facebook Pages.'
+        }));
+    }
+
+    const connectedAccounts = discovered.map(item =>
+      dbInstance.connectInstagramAccountFromMeta(
+        {
+          ownerUid: stateRec.ownerUid,
+          igUserId: item.igUserId,
+          pageId: item.pageId,
+          username: item.username,
+          displayName: item.displayName,
+          profilePictureUrl: item.profilePictureUrl,
+          accountType: item.accountType,
+          followersCount: item.followersCount,
+          followingCount: item.followingCount,
+          mediaCount: item.mediaCount,
+          permissions: item.permissions,
+          accessToken: item.accessToken,
+          expiresInSeconds: tokenRes.expiresInSeconds,
+          universityId: stateRec.universityId,
+          universityName: stateRec.universityName
+        },
+        stateRec.ownerUid,
+        'Student'
+      )
+    );
+
+    return res
+      .status(200)
+      .setHeader('Content-Type', 'text/html')
+      .send(renderOAuthPopupHtml({
+        success: true,
+        targetOrigin: stateRec.redirectOrigin,
+        accounts: connectedAccounts
+      }));
+  } catch (err: any) {
+    return res
+      .status(502)
+      .setHeader('Content-Type', 'text/html')
+      .send(renderOAuthPopupHtml({
+        success: false,
+        targetOrigin: stateRec.redirectOrigin,
+        errorMessage: err?.message || 'Failed to exchange Meta OAuth code.'
+      }));
+  }
+});
+
+app.get('/api/instagram/accounts', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accounts = req.admin
+    ? dbInstance.getInstagramAccounts()
+    : dbInstance.getInstagramAccounts(req.user!.id);
+  return res.json({ accounts });
 });
 
 app.post('/api/instagram/accounts', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  if (!req.admin) {
+    return res.status(400).json({
+      error: 'MetaOAuthRequired',
+      message: 'Instagram accounts must be connected via official Meta OAuth authorization.'
+    });
+  }
   try {
-    const isAdmin = Boolean(req.admin);
-    const actorEmail = req.admin?.email || req.user?.email || 'user';
-    const actorUid = req.admin?.adminId || req.user!.id;
-    const actorRole = isAdmin ? 'Admin' : 'Student';
-    const payload = isAdmin ? (req.body || {}) : { ...(req.body || {}), ownerUid: actorUid };
-    const account = dbInstance.connectInstagramAccount(payload, actorEmail, actorRole, actorUid);
+    const { actorEmail, actorUid } = getActorContext(req);
+    const account = dbInstance.connectInstagramAccount(req.body || {}, actorEmail, 'Admin', actorUid);
     return res.json({ success: true, account });
   } catch (err: any) {
-    const status = String(err?.message || '').includes('belongs to another') ? 403 : 400;
-    return res.status(status).json({ error: status === 403 ? 'Forbidden' : 'ConnectFailed', message: err.message });
+    return res.status(400).json({ error: 'ConnectFailed', message: err.message });
   }
 });
 
-app.post('/api/instagram/accounts/:id/refresh', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+app.get('/api/instagram/accounts/:id/health', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const owned = getOwnedAccountOrError(req.params.id, req, res);
+  if (!owned) return;
   try {
-    const isAdmin = Boolean(req.admin);
-    const actorEmail = req.admin?.email || req.user?.email || 'user';
-    const actorUid = req.admin?.adminId || req.user!.id;
-    const account = dbInstance.refreshInstagramAccount(req.params.id, actorEmail, isAdmin ? 'Admin' : 'Student', actorUid);
-    return res.json({ success: true, account });
+    const result = await checkAndRefreshAccountHealth(owned.id);
+    return res.json(result);
   } catch (err: any) {
-    const status = String(err?.message || '').startsWith('Forbidden') ? 403 : 400;
-    return res.status(status).json({ error: status === 403 ? 'Forbidden' : 'RefreshFailed', message: err.message });
+    return res.status(err?.statusCode || 502).json({ error: 'HealthCheckFailed', message: err.message });
+  }
+});
+
+app.post('/api/instagram/accounts/:id/refresh', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const owned = getOwnedAccountOrError(req.params.id, req, res);
+  if (!owned) return;
+  try {
+    const health = await checkAndRefreshAccountHealth(owned.id);
+    if (!health.tokenValid) {
+      return res.status(401).json({
+        error: 'TokenExpiredOrMissing',
+        message: health.error || 'Access token is invalid or expired. Please reauthorize via Meta OAuth.',
+        account: health.account
+      });
+    }
+    return res.json({ success: true, account: health.account, refreshed: health.refreshed });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 400).json({ error: 'RefreshFailed', message: err.message });
   }
 });
 
 app.post('/api/instagram/accounts/:id/disconnect', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
   try {
-    const isAdmin = Boolean(req.admin);
-    const actorEmail = req.admin?.email || req.user?.email || 'user';
-    const actorUid = req.admin?.adminId || req.user!.id;
+    const { isAdmin, actorEmail, actorUid } = getActorContext(req);
     const account = dbInstance.disconnectInstagramAccount(req.params.id, actorEmail, isAdmin ? 'Admin' : 'Student', actorUid);
     return res.json({ success: true, account });
   } catch (err: any) {
     const status = String(err?.message || '').startsWith('Forbidden') ? 403 : 400;
     return res.status(status).json({ error: status === 403 ? 'Forbidden' : 'DisconnectFailed', message: err.message });
   }
+});
+
+// --- INSTAGRAM CONTENT UPLOAD & PUBLISHING ---
+app.post('/api/instagram/posts/upload', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const clientIp = getNormalizedClientIp(req);
+  const { actorUid } = getActorContext(req);
+  const uploadLimit = dbInstance.consumeRateLimit(`ig_upload:${actorUid}:${clientIp}`, 25, 15 * 60 * 1000, 15 * 60 * 1000);
+  if (!uploadLimit.allowed) {
+    return res.status(429).json({
+      error: 'TooManyRequests',
+      message: `Upload rate limit reached. Wait ${uploadLimit.retryAfterSeconds}s.`
+    });
+  }
+
+  try {
+    const { dataUrl } = req.body || {};
+    if (!dataUrl || typeof dataUrl !== 'string') {
+      return res.status(400).json({ error: 'BadRequest', message: 'Media dataUrl is required.' });
+    }
+    const stored = validateAndStoreMediaUpload(dataUrl, 8 * 1024 * 1024, 35 * 1024 * 1024);
+
+    dbInstance.registerUploadedFile({
+      id: stored.fileId,
+      ownerUid: actorUid,
+      mimeType: stored.mimeType,
+      ext: stored.ext,
+      sizeBytes: stored.sizeBytes,
+      sha256: stored.sha256,
+      isPublic: false,
+      createdAt: new Date().toISOString()
+    });
+
+    const signed = signFileAccessToken(stored.fileId, 3600);
+    return res.status(201).json({
+      success: true,
+      fileId: stored.fileId,
+      mimeType: stored.mimeType,
+      mediaKind: stored.mediaKind,
+      sizeBytes: stored.sizeBytes,
+      url: `/api/files/${stored.fileId}`,
+      previewUrl: `/api/files/${stored.fileId}?exp=${signed.exp}&sig=${signed.sig}`
+    });
+  } catch (err: any) {
+    return res.status(400).json({ error: 'UploadRejected', message: err.message || 'Invalid media upload.' });
+  }
+});
+
+function resolvePostMediaUrls(
+  rawUrls: unknown,
+  actorUid: string,
+  isAdmin: boolean
+): string[] {
+  if (!Array.isArray(rawUrls) || rawUrls.length === 0) {
+    throw new Error('At least one valid image or video URL is required.');
+  }
+  if (rawUrls.length > 10) {
+    throw new Error('Carousels support at most 10 media items.');
+  }
+  return rawUrls.map(raw => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) throw new Error('Empty media URL provided.');
+    if (trimmed.startsWith('/api/files/')) {
+      const fid = trimmed.replace('/api/files/', '').split('?')[0];
+      const rec = dbInstance.getUploadedFile(fid);
+      if (!rec || (!isAdmin && rec.ownerUid !== actorUid)) {
+        throw new Error('Unauthorized or invalid uploaded media reference.');
+      }
+      return `/api/files/${fid}`;
+    }
+    const check = validateSafeHttpUrl(trimmed, { allowHttp: false });
+    if (!check.valid || !check.normalized) {
+      throw new Error(`Invalid media URL: ${check.reason}`);
+    }
+    return check.normalized;
+  });
+}
+
+app.get('/api/instagram/posts', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+  const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+  const posts = sqliteStorage.getInstagramPosts({
+    ownerUid: req.admin ? undefined : req.user!.id,
+    accountId,
+    status
+  });
+  return res.json({ posts });
+});
+
+app.post('/api/instagram/posts', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  try {
+    const { isAdmin, actorUid } = getActorContext(req);
+    const body = req.body || {};
+    const accountId = String(body.accountId || '').trim();
+    const account = getOwnedAccountOrError(accountId, req, res);
+    if (!account) return;
+
+    const caption = String(body.caption || '').trim();
+    if (!caption) {
+      return res.status(400).json({ error: 'BadRequest', message: 'Post caption is required.' });
+    }
+    if (caption.length > 2200) {
+      return res.status(400).json({ error: 'BadRequest', message: 'Instagram captions cannot exceed 2,200 characters.' });
+    }
+
+    const mediaType = (['IMAGE', 'CAROUSEL', 'REELS', 'STORY'].includes(String(body.mediaType))
+      ? String(body.mediaType)
+      : 'IMAGE') as InstagramPost['mediaType'];
+    const mediaUrls = resolvePostMediaUrls(body.mediaUrls, actorUid, isAdmin);
+    const hashtags = typeof body.hashtags === 'string' ? body.hashtags.trim().slice(0, 500) : undefined;
+    const requestedStatus = String(body.status || 'DRAFT').toUpperCase();
+    const publishNow = Boolean(body.publishNow) || requestedStatus === 'PUBLISHED';
+
+    let scheduledFor: string | undefined;
+    if (requestedStatus === 'SCHEDULED' && !publishNow) {
+      const schedTime = new Date(String(body.scheduledFor || ''));
+      if (Number.isNaN(schedTime.getTime()) || schedTime.getTime() <= Date.now()) {
+        return res.status(400).json({ error: 'InvalidSchedule', message: 'Scheduled time must be a valid future timestamp.' });
+      }
+      scheduledFor = schedTime.toISOString();
+    }
+
+    const postId = `post_${crypto.randomBytes(6).toString('hex')}`;
+    const signedUrls = signInternalMediaUrlsForExternalFetch(mediaUrls);
+
+    const draftPost = sqliteStorage.upsertInstagramPost({
+      id: postId,
+      ownerUid: account.ownerUid || actorUid,
+      accountId: account.id,
+      accountUsername: account.username,
+      mediaType,
+      mediaUrls: publishNow ? signedUrls : mediaUrls,
+      caption,
+      hashtags,
+      status: publishNow ? 'PUBLISHING' : (scheduledFor ? 'SCHEDULED' : 'DRAFT'),
+      scheduledFor,
+      retryCount: 0,
+      idempotencyKey: typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+        ? body.idempotencyKey.trim()
+        : `idem_${postId}`,
+      createdAt: new Date().toISOString()
+    });
+
+    if (publishNow) {
+      try {
+        const published = await publishPostToMetaGraph(draftPost.id, getBaseUrl(req));
+        return res.status(201).json({ success: true, post: published });
+      } catch (pubErr: any) {
+        const failedPost = sqliteStorage.upsertInstagramPost({
+          ...draftPost,
+          status: 'FAILED',
+          failureReason: pubErr?.message || 'Publishing failed'
+        });
+        return res.status(pubErr?.statusCode || 502).json({
+          error: 'PublishFailed',
+          message: pubErr?.message || 'Instagram did not confirm publishing.',
+          post: failedPost
+        });
+      }
+    }
+
+    return res.status(201).json({ success: true, post: draftPost });
+  } catch (err: any) {
+    return res.status(400).json({ error: 'PostCreationFailed', message: err.message || 'Could not create post.' });
+  }
+});
+
+app.put('/api/instagram/posts/:id', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const existing = sqliteStorage.getInstagramPostById(req.params.id);
+  if (!existing) {
+    return res.status(404).json({ error: 'NotFound', message: 'Post not found.' });
+  }
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && existing.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot modify this post.' });
+  }
+  if (existing.status === 'PUBLISHED' || existing.status === 'PUBLISHING') {
+    return res.status(400).json({ error: 'InvalidState', message: 'Published or actively publishing posts cannot be edited.' });
+  }
+
+  try {
+    const body = req.body || {};
+    const nextCaption = typeof body.caption === 'string' ? body.caption.trim() : existing.caption;
+    if (!nextCaption) {
+      return res.status(400).json({ error: 'BadRequest', message: 'Post caption cannot be empty.' });
+    }
+    const nextMediaUrls = body.mediaUrls ? resolvePostMediaUrls(body.mediaUrls, actorUid, isAdmin) : existing.mediaUrls;
+    const nextStatus = (['DRAFT', 'SCHEDULED'].includes(String(body.status || '').toUpperCase())
+      ? String(body.status).toUpperCase()
+      : existing.status) as InstagramPost['status'];
+
+    let nextScheduledFor = existing.scheduledFor;
+    if (nextStatus === 'SCHEDULED') {
+      const candidate = body.scheduledFor || existing.scheduledFor;
+      const d = new Date(String(candidate || ''));
+      if (Number.isNaN(d.getTime()) || d.getTime() <= Date.now()) {
+        return res.status(400).json({ error: 'InvalidSchedule', message: 'Scheduled time must be in the future.' });
+      }
+      nextScheduledFor = d.toISOString();
+    } else if (nextStatus === 'DRAFT') {
+      nextScheduledFor = undefined;
+    }
+
+    const updated = sqliteStorage.upsertInstagramPost({
+      ...existing,
+      caption: nextCaption,
+      hashtags: typeof body.hashtags === 'string' ? body.hashtags.trim() : existing.hashtags,
+      mediaUrls: nextMediaUrls,
+      mediaType: (['IMAGE', 'CAROUSEL', 'REELS', 'STORY'].includes(String(body.mediaType))
+        ? String(body.mediaType)
+        : existing.mediaType) as InstagramPost['mediaType'],
+      status: nextStatus,
+      scheduledFor: nextScheduledFor,
+      failureReason: undefined
+    });
+    return res.json({ success: true, post: updated });
+  } catch (err: any) {
+    return res.status(400).json({ error: 'PostUpdateFailed', message: err.message });
+  }
+});
+
+app.delete('/api/instagram/posts/:id', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const existing = sqliteStorage.getInstagramPostById(req.params.id);
+  if (!existing) {
+    return res.status(404).json({ error: 'NotFound', message: 'Post not found.' });
+  }
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && existing.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot delete this post.' });
+  }
+  sqliteStorage.deleteInstagramPost(existing.id);
+  return res.json({ success: true });
+});
+
+app.post('/api/instagram/posts/:id/publish', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const existing = sqliteStorage.getInstagramPostById(req.params.id);
+  if (!existing) {
+    return res.status(404).json({ error: 'NotFound', message: 'Post not found.' });
+  }
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && existing.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot publish this post.' });
+  }
+  if (existing.status === 'PUBLISHED' && existing.igMediaId) {
+    return res.json({ success: true, post: existing });
+  }
+
+  const signedMedia = signInternalMediaUrlsForExternalFetch(existing.mediaUrls);
+  const locked = sqliteStorage.upsertInstagramPost({
+    ...existing,
+    mediaUrls: signedMedia,
+    status: 'PUBLISHING',
+    failureReason: undefined
+  });
+
+  try {
+    const published = await publishPostToMetaGraph(locked.id, getBaseUrl(req));
+    return res.json({ success: true, post: published });
+  } catch (err: any) {
+    const failed = sqliteStorage.upsertInstagramPost({
+      ...locked,
+      status: 'FAILED',
+      failureReason: err?.message || 'Meta Graph publishing failed'
+    });
+    return res.status(err?.statusCode || 502).json({
+      error: 'PublishFailed',
+      message: err?.message || 'Instagram did not confirm publishing.',
+      post: failed
+    });
+  }
+});
+
+// --- COMMENTS MANAGEMENT ---
+app.get('/api/instagram/comments', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+  const comments = sqliteStorage.getInstagramComments({
+    ownerUid: req.admin ? undefined : req.user!.id,
+    accountId
+  });
+  return res.json({ comments });
+});
+
+app.post('/api/instagram/comments/sync', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = String(req.body?.accountId || '').trim();
+  const owned = getOwnedAccountOrError(accountId, req, res);
+  if (!owned) return;
+  try {
+    const synced = await syncCommentsFromMeta(owned.id);
+    return res.json({ success: true, count: synced.length, comments: synced });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({ error: 'CommentSyncFailed', message: err.message });
+  }
+});
+
+app.post('/api/instagram/comments/:id/reply', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const comment = sqliteStorage.getInstagramCommentById(req.params.id);
+  if (!comment) return res.status(404).json({ error: 'NotFound', message: 'Comment not found.' });
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && comment.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot reply to this comment.' });
+  }
+  const text = String(req.body?.text || '').trim();
+  if (!text) return res.status(400).json({ error: 'BadRequest', message: 'Reply text is required.' });
+  try {
+    const updated = await replyCommentOnMeta(comment.id, text);
+    return res.json({ success: true, comment: updated });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({ error: 'CommentReplyFailed', message: err.message });
+  }
+});
+
+app.post('/api/instagram/comments/:id/hide', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const comment = sqliteStorage.getInstagramCommentById(req.params.id);
+  if (!comment) return res.status(404).json({ error: 'NotFound', message: 'Comment not found.' });
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && comment.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot moderate this comment.' });
+  }
+  try {
+    const hide = typeof req.body?.hide === 'boolean' ? req.body.hide : comment.status !== 'HIDDEN';
+    const updated = await hideCommentOnMeta(comment.id, hide);
+    return res.json({ success: true, comment: updated });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({ error: 'CommentModerationFailed', message: err.message });
+  }
+});
+
+app.delete('/api/instagram/comments/:id', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const comment = sqliteStorage.getInstagramCommentById(req.params.id);
+  if (!comment) return res.status(404).json({ error: 'NotFound', message: 'Comment not found.' });
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && comment.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot delete this comment.' });
+  }
+  try {
+    await deleteCommentOnMeta(comment.id);
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({ error: 'CommentDeleteFailed', message: err.message });
+  }
+});
+
+// --- UNIFIED DIRECT MESSAGE INBOX ---
+app.get('/api/instagram/conversations', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+  const conversations = sqliteStorage.getInstagramConversations({
+    ownerUid: req.admin ? undefined : req.user!.id,
+    accountId
+  });
+  return res.json({ conversations });
+});
+
+app.post('/api/instagram/conversations/sync', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = String(req.body?.accountId || '').trim();
+  const owned = getOwnedAccountOrError(accountId, req, res);
+  if (!owned) return;
+  try {
+    const conversations = await syncConversationsFromMeta(owned.id);
+    return res.json({ success: true, count: conversations.length, conversations });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({ error: 'InboxSyncFailed', message: err.message });
+  }
+});
+
+app.post('/api/instagram/conversations/:id/read', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const conv = sqliteStorage.getInstagramConversationById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'NotFound', message: 'Conversation not found.' });
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && conv.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'Access denied.' });
+  }
+  sqliteStorage.markConversationRead(conv.id);
+  return res.json({ success: true });
+});
+
+app.post('/api/instagram/conversations/:id/flags', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const conv = sqliteStorage.getInstagramConversationById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'NotFound', message: 'Conversation not found.' });
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && conv.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'Access denied.' });
+  }
+  const updated = sqliteStorage.updateConversationFlags(conv.id, {
+    isImportant: typeof req.body?.isImportant === 'boolean' ? req.body.isImportant : undefined,
+    isArchived: typeof req.body?.isArchived === 'boolean' ? req.body.isArchived : undefined
+  });
+  return res.json({ success: true, conversation: updated });
+});
+
+app.post('/api/instagram/conversations/:id/messages', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const conv = sqliteStorage.getInstagramConversationById(req.params.id);
+  if (!conv) return res.status(404).json({ error: 'NotFound', message: 'Conversation not found.' });
+  const { isAdmin, actorUid } = getActorContext(req);
+  if (!isAdmin && conv.ownerUid !== actorUid) {
+    return res.status(403).json({ error: 'Forbidden', message: 'You cannot send messages in this conversation.' });
+  }
+
+  const text = String(req.body?.text || '').trim();
+  let attachment: { type: 'image' | 'video' | 'file'; url: string } | undefined;
+  if (req.body?.attachmentUrl) {
+    const rawAtt = String(req.body.attachmentUrl).trim();
+    if (rawAtt.startsWith('/api/files/')) {
+      const fid = rawAtt.replace('/api/files/', '').split('?')[0];
+      const rec = dbInstance.getUploadedFile(fid);
+      if (!rec || (!isAdmin && rec.ownerUid !== actorUid)) {
+        return res.status(403).json({ error: 'Forbidden', message: 'Unauthorized attachment file.' });
+      }
+      const signed = signFileAccessToken(fid, 3600);
+      attachment = {
+        type: rec.ext === 'mp4' ? 'video' : 'image',
+        url: `/api/files/${fid}?exp=${signed.exp}&sig=${signed.sig}`
+      };
+    } else {
+      const check = validateSafeHttpUrl(rawAtt, { allowHttp: false });
+      if (!check.valid || !check.normalized) {
+        return res.status(400).json({ error: 'InvalidAttachmentUrl', message: check.reason || 'Invalid attachment URL.' });
+      }
+      attachment = {
+        type: req.body?.attachmentType === 'video' ? 'video' : 'image',
+        url: check.normalized
+      };
+    }
+  }
+
+  if (!text && !attachment) {
+    return res.status(400).json({ error: 'BadRequest', message: 'Message text or attachment is required.' });
+  }
+
+  try {
+    const sent = await sendDirectMessageOnMeta(conv.id, text, attachment, getBaseUrl(req));
+    return res.status(201).json({ success: true, message: sent });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({
+      error: 'DirectMessageFailed',
+      message: err?.message || 'Failed to send Direct Message via Meta.'
+    });
+  }
+});
+
+// --- ANALYTICS & INSIGHTS ---
+app.get('/api/instagram/insights', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : '';
+  const rangeStr = String(req.query.range || '28d');
+  const rangeDays = rangeStr === '7d' ? 7 : rangeStr === '14d' ? 14 : rangeStr === '90d' ? 90 : 28;
+
+  if (!accountId || accountId === 'ALL') {
+    const accounts = req.admin
+      ? dbInstance.getInstagramAccounts()
+      : dbInstance.getInstagramAccounts(req.user!.id);
+    const allSnaps = accounts.flatMap(a => sqliteStorage.getInsightsSnapshots(a.id, rangeDays));
+    const sumField = (values: Array<number | null | undefined>): number | null => {
+      const nums = values.filter((v): v is number => typeof v === 'number');
+      return nums.length > 0 ? nums.reduce((a, b) => a + b, 0) : null;
+    };
+    return res.json({
+      account: null,
+      summary: {
+        accountId: 'ALL',
+        rangeDays,
+        followersCount: sumField(accounts.map(a => a.followersCount)),
+        reach: sumField(allSnaps.map(s => s.reach)),
+        impressions: sumField(allSnaps.map(s => s.impressions)),
+        profileViews: sumField(allSnaps.map(s => s.profileViews)),
+        accountsEngaged: sumField(allSnaps.map(s => s.accountsEngaged)),
+        interactions: sumField(allSnaps.map(s => s.interactions)),
+        lastSyncedAt: accounts.map(a => a.lastSyncedAt).filter(Boolean).sort().pop() || null
+      },
+      snapshots: allSnaps
+    });
+  }
+
+  const owned = getOwnedAccountOrError(accountId, req, res);
+  if (!owned) return;
+
+  const snapshots = sqliteStorage.getInsightsSnapshots(owned.id, rangeDays);
+  const sumNullable = (getter: (s: typeof snapshots[number]) => number | null): number | null => {
+    const vals = snapshots.map(getter).filter((v): v is number => typeof v === 'number');
+    return vals.length > 0 ? vals.reduce((a, b) => a + b, 0) : null;
+  };
+  const latestFollowers = [...snapshots].reverse().find(s => typeof s.followersCount === 'number')?.followersCount
+    ?? owned.followersCount
+    ?? null;
+
+  return res.json({
+    account: owned,
+    summary: {
+      accountId: owned.id,
+      rangeDays,
+      followersCount: latestFollowers,
+      reach: sumNullable(s => s.reach) ?? owned.reach28d ?? null,
+      impressions: sumNullable(s => s.impressions) ?? owned.impressions28d ?? null,
+      profileViews: sumNullable(s => s.profileViews),
+      accountsEngaged: sumNullable(s => s.accountsEngaged),
+      interactions: sumNullable(s => s.interactions) ?? owned.interactions28d ?? null,
+      lastSyncedAt: owned.lastSyncedAt || null
+    },
+    snapshots
+  });
+});
+
+app.post('/api/instagram/insights/sync', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = String(req.body?.accountId || '').trim();
+  const owned = getOwnedAccountOrError(accountId, req, res);
+  if (!owned) return;
+  try {
+    const snapshot = await syncInsightsFromMeta(owned.id);
+    const updatedAccount = sqliteStorage.getInstagramAccountById(owned.id);
+    return res.json({ success: true, snapshot, account: updatedAccount });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 502).json({ error: 'InsightsSyncFailed', message: err.message });
+  }
+});
+
+// --- WORKSPACE NOTIFICATIONS ---
+app.get('/api/notifications', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const { actorUid } = getActorContext(req);
+  const accountId = typeof req.query.accountId === 'string' ? req.query.accountId : undefined;
+  const notifications = sqliteStorage.getNotifications(actorUid, accountId);
+  return res.json({ notifications });
+});
+
+app.post('/api/notifications/:id/read', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const { actorUid } = getActorContext(req);
+  sqliteStorage.markNotificationRead(req.params.id, actorUid);
+  return res.json({ success: true });
+});
+
+app.post('/api/notifications/read-all', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const { actorUid } = getActorContext(req);
+  const accountId = typeof req.body?.accountId === 'string' ? req.body.accountId : undefined;
+  sqliteStorage.markAllNotificationsRead(actorUid, accountId);
+  return res.json({ success: true });
+});
+
+// --- META GRAPH API WEBHOOK RECEIVER (HMAC-SHA256 Verified & Replay Protected) ---
+app.get('/api/webhooks/meta', (req: Request, res: Response) => {
+  const mode = String(req.query['hub.mode'] || '');
+  const token = String(req.query['hub.verify_token'] || '');
+  const challenge = String(req.query['hub.challenge'] || '');
+  const cfg = getMetaRuntimeConfig();
+
+  if (!cfg.webhookVerifyToken) {
+    return res.status(503).send('Meta webhook verify token is not configured.');
+  }
+  if (mode === 'subscribe' && timingSafeEqualStr(token, cfg.webhookVerifyToken)) {
+    return res.status(200).setHeader('Content-Type', 'text/plain').send(challenge);
+  }
+  return res.status(403).send('Invalid Meta webhook verification token.');
+});
+
+app.post('/api/webhooks/meta', (req: Request, res: Response) => {
+  const cfg = getMetaRuntimeConfig();
+  if (!cfg.appSecret) {
+    return res.status(503).json({
+      error: 'WebhookSecretNotConfigured',
+      message: 'META_APP_SECRET is required to verify Meta webhook signatures.'
+    });
+  }
+
+  const rawBody: Buffer = (req as any).rawBody;
+  const sigHeader = typeof req.headers['x-hub-signature-256'] === 'string'
+    ? req.headers['x-hub-signature-256']
+    : undefined;
+
+  if (!verifyMetaWebhookSignature(rawBody, sigHeader, cfg.appSecret)) {
+    dbInstance.logSecurityEvent(
+      'HIGH',
+      'META_WEBHOOK_INVALID_SIGNATURE',
+      'Rejected Meta webhook POST with missing or invalid X-Hub-Signature-256',
+      undefined,
+      getNormalizedClientIp(req)
+    );
+    return res.status(401).json({
+      error: 'InvalidWebhookSignature',
+      message: 'X-Hub-Signature-256 verification failed.'
+    });
+  }
+
+  const result = processMetaWebhookPayload(req.body);
+  return res.status(200).json({ received: true, ...result });
 });
 
 // -----------------------------------------------------------------------------
@@ -1414,7 +2286,7 @@ app.post('/api/admin/submissions/:id/review', requireAdminAuth, (req: Authentica
   }
 });
 
-app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, (req: AuthenticatedAdminRequest, res: Response) => {
+app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, async (req: AuthenticatedAdminRequest, res: Response) => {
   try {
     const { targetInstagramHandle, customPostUrl } = req.body || {};
     const existing = dbInstance.getSubmissionById(req.params.id);
@@ -1429,10 +2301,49 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, (req:
     }
 
     const cleanHandle = (targetInstagramHandle || existing.universityInstagramHandle || 'campusconnect').replace(/^@/, '');
-    const postCode = crypto.randomBytes(5).toString('hex');
-    const postUrl = (typeof customPostUrl === 'string' && customPostUrl.trim())
-      ? customPostUrl.trim()
-      : `https://www.instagram.com/p/C_${postCode}/`;
+    let postUrl = typeof customPostUrl === 'string' ? customPostUrl.trim() : '';
+
+    if (!postUrl) {
+      // Attempt live Meta Graph publishing only if a Meta OAuth connected account exists for this handle/university
+      const matchedAcc = dbInstance.getInstagramAccounts().find(
+        a => a.status === 'CONNECTED' &&
+             Boolean(a.igUserId) &&
+             Boolean(sqliteStorage.getInstagramAccountToken(a.id)) &&
+             (a.username.replace(/^@/, '').toLowerCase() === cleanHandle.toLowerCase() || a.universityId === existing.universityId)
+      );
+
+      if (!matchedAcc) {
+        return res.status(400).json({
+          error: 'InstagramConfirmationRequired',
+          message: `No live Meta OAuth token is connected for @${cleanHandle}. Either connect @${cleanHandle} via Meta OAuth or enter the verified Instagram post URL after publishing.`
+        });
+      }
+
+      const rawImg = existing.watermarkedImagePath || existing.originalImagePath;
+      const mediaUrls = signInternalMediaUrlsForExternalFetch([rawImg]);
+      const createdPost = sqliteStorage.upsertInstagramPost({
+        id: `post_sub_${existing.id}_${Date.now()}`,
+        ownerUid: matchedAcc.ownerUid || req.admin?.adminId || 'admin',
+        accountId: matchedAcc.id,
+        accountUsername: matchedAcc.username,
+        mediaType: 'IMAGE',
+        mediaUrls,
+        caption: existing.caption || `${existing.studentDisplayName} — ${existing.universityName}`,
+        status: 'PUBLISHING',
+        retryCount: 0,
+        idempotencyKey: `sub_pub_${existing.id}`,
+        createdAt: new Date().toISOString()
+      });
+
+      const published = await publishPostToMetaGraph(createdPost.id, getBaseUrl(req));
+      if (!published.igPermalink && !published.igMediaId) {
+        return res.status(502).json({
+          error: 'MetaPublishUnconfirmed',
+          message: 'Instagram Graph API did not return a confirmed permalink or media ID.'
+        });
+      }
+      postUrl = published.igPermalink || `https://www.instagram.com/p/${published.igMediaId}/`;
+    }
 
     const sub = dbInstance.publishSubmissionToInstagram(req.params.id, postUrl, cleanHandle, req.admin?.email || 'admin');
 
@@ -1461,10 +2372,10 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, (req:
       instagramPostUrl: sub.instagramPostUrl,
       targetHandle: `@${cleanHandle}`,
       submission: sub,
-      message: `Post successfully published to official university account @${cleanHandle}!`
+      message: `Post confirmed published to @${cleanHandle}!`
     });
   } catch (err: any) {
-    return res.status(400).json({ error: 'PublishFailed', message: err.message });
+    return res.status(err?.statusCode || 400).json({ error: 'PublishFailed', message: err.message });
   }
 });
 
@@ -1558,8 +2469,13 @@ app.get('/api/files/:id', (req: AuthenticatedUserRequest, res: Response) => {
     return res.status(403).json({ error: 'Forbidden', message: 'You are not authorized to view this file.' });
   }
 
-  const filePath = resolvePrivateUploadPath(record.id, record.ext);
-  if (!filePath) {
+  let filePath: string;
+  try {
+    filePath = resolvePrivateUploadPath(record.id, record.ext);
+  } catch {
+    return res.status(404).json({ error: 'NotFound', message: 'File binary unavailable.' });
+  }
+  if (!filePath || !fs.existsSync(filePath)) {
     return res.status(404).json({ error: 'NotFound', message: 'File binary unavailable.' });
   }
 
@@ -1567,7 +2483,11 @@ app.get('/api/files/:id', (req: AuthenticatedUserRequest, res: Response) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', 'sandbox');
   res.setHeader('Cache-Control', record.isPublic ? 'public, max-age=3600' : 'private, no-store');
-  return res.sendFile(filePath);
+  return res.sendFile(filePath, (err) => {
+    if (err && !res.headersSent) {
+      res.status(404).json({ error: 'NotFound', message: 'File binary unavailable.' });
+    }
+  });
 });
 
 // -----------------------------------------------------------------------------
@@ -1837,6 +2757,54 @@ app.post('/api/users/change-password', requireUserAuth, (req: AuthenticatedUserR
   }
 });
 
+app.get('/api/users/preferences', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const { actorUid } = getActorContext(req);
+  return res.json({ preferences: sqliteStorage.getUserPreferences(actorUid) });
+});
+
+app.put('/api/users/preferences', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const { actorUid } = getActorContext(req);
+  const saved = sqliteStorage.saveUserPreferences(actorUid, {
+    accountAlerts: typeof req.body?.accountAlerts === 'boolean' ? req.body.accountAlerts : undefined,
+    publishingAlerts: typeof req.body?.publishingAlerts === 'boolean' ? req.body.publishingAlerts : undefined
+  });
+  return res.json({ success: true, preferences: saved });
+});
+
+app.delete('/api/users/account', requireUserAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  if (!currentPassword) {
+    return res.status(400).json({
+      error: 'PasswordRequired',
+      message: 'Please enter your current password to confirm account deletion.'
+    });
+  }
+
+  const rawUser = sqliteStorage.getUserById(req.user!.id) as (User & { passwordHash?: string; passwordSalt?: string }) | null;
+  if (!rawUser || !rawUser.passwordHash) {
+    return res.status(400).json({ error: 'AccountError', message: 'Could not verify user credentials.' });
+  }
+
+  const check = verifyPasswordConstantTime(currentPassword, rawUser.passwordHash, rawUser.passwordSalt);
+  if (!check.valid) {
+    return res.status(401).json({ error: 'InvalidPassword', message: 'Incorrect current password.' });
+  }
+
+  dbInstance.logAudit({
+    actorUid: req.user!.id,
+    actorEmail: req.user!.email,
+    actorRole: 'Student',
+    action: 'USER_ACCOUNT_DELETED',
+    targetType: 'USER',
+    targetId: req.user!.id,
+    details: `User ${req.user!.email} permanently deleted their workspace account`
+  });
+
+  sqliteStorage.deleteUserCascade(req.user!.id);
+  res.clearCookie('cc_user_session', getCookieSecurityFlags(req));
+  return res.json({ success: true, message: 'Your account and workspace data have been permanently deleted.' });
+});
+
 // -----------------------------------------------------------------------------
 // PUBLIC DIRECTORY, PAYMENTS & SIGNED WEBHOOKS
 // -----------------------------------------------------------------------------
@@ -1908,6 +2876,8 @@ app.post('/api/payments/create-intent', requireUserAuth, async (req: Authenticat
       'automatic_payment_methods[enabled]': 'true'
     });
 
+    const stripeController = new AbortController();
+    const stripeTimer = setTimeout(() => stripeController.abort(), 12000);
     const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
       method: 'POST',
       headers: {
@@ -1917,8 +2887,9 @@ app.post('/api/payments/create-intent', requireUserAuth, async (req: Authenticat
           ? idempotencyKey.trim()
           : `pi_create_${sub.id}_${req.user!.id}`
       },
-      body: bodyParams.toString()
-    });
+      body: bodyParams.toString(),
+      signal: stripeController.signal
+    }).finally(() => clearTimeout(stripeTimer));
 
     const intent: any = await stripeRes.json().catch(() => ({}));
     if (!stripeRes.ok || !intent?.id || !intent?.client_secret) {
@@ -1936,7 +2907,10 @@ app.post('/api/payments/create-intent', requireUserAuth, async (req: Authenticat
       amountUsd: 6.00,
       currency: 'USD'
     });
-  } catch {
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return res.status(504).json({ error: 'GatewayTimeout', message: 'Stripe timed out. Please try again.' });
+    }
     return res.status(500).json({ error: 'PaymentInitFailed', message: 'Could not initialize Stripe checkout.' });
   }
 });
@@ -1979,12 +2953,15 @@ app.post('/api/payments/verify', requireUserAuth, async (req: AuthenticatedUserR
       return res.status(400).json({ error: 'InvalidPaymentIntent', message: 'Invalid Stripe PaymentIntent identifier.' });
     }
 
+    const verifyController = new AbortController();
+    const verifyTimer = setTimeout(() => verifyController.abort(), 12000);
     const stripeRes = await fetch(`https://api.stripe.com/v1/payment_intents/${encodeURIComponent(cleanPi)}`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${secretKey}`
-      }
-    });
+      },
+      signal: verifyController.signal
+    }).finally(() => clearTimeout(verifyTimer));
     const intent: any = await stripeRes.json().catch(() => ({}));
     if (!stripeRes.ok || !intent?.id) {
       return res.status(402).json({
@@ -2440,6 +3417,9 @@ async function startServer() {
     app.use(express.static(distPath));
     app.get('*', (req: Request, res: Response) => {
       const indexPath = path.join(distPath, 'index.html');
+      if (!fs.existsSync(indexPath)) {
+        return res.status(503).send('Application build not found. Run npm run build before starting production server.');
+      }
       try {
         if (extractCommunitySlugFromPath(req.path)) {
           const raw = fs.readFileSync(indexPath, 'utf-8');
@@ -2449,16 +3429,24 @@ async function startServer() {
       } catch {
         // Fallback to standard static index.html
       }
-      res.sendFile(indexPath);
+      return res.sendFile(indexPath, (err) => {
+        if (err && !res.headersSent) {
+          res.status(500).send('Unable to serve application entry point.');
+        }
+      });
     });
   }
+
+  startPostScheduler(15000);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`CampusConnect Server listening on http://0.0.0.0:${PORT} (env: ${process.env.NODE_ENV || 'development'})`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.DISABLE_AUTO_LISTEN !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

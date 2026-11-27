@@ -57,25 +57,32 @@ export const StudentDashboardPage: React.FC = () => {
   const [isFindSchoolModalOpen, setIsFindSchoolModalOpen] = useState(false);
   const [schoolSearchQuery, setSchoolSearchQuery] = useState('');
 
-  // Top Up Wallet Modal
-  const [isTopUpModalOpen, setIsTopUpModalOpen] = useState(false);
-  const [topUpAmount, setTopUpAmount] = useState('6.00');
-  const [walletBalance, setWalletBalance] = useState<number>(() => {
-    try {
-      const stored = localStorage.getItem('campusconnect_wallet_balance');
-      return stored ? parseFloat(stored) : 0.00;
-    } catch {
-      return 0.00;
-    }
-  });
-  const [walletTopUps, setWalletTopUps] = useState<Array<{ id: string; amount: number; createdAt: string; description: string }>>(() => {
-    try {
-      const stored = localStorage.getItem('campusconnect_wallet_transactions');
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      return [];
-    }
-  });
+  // Billing / Stripe gateway status & guidance modal
+  const [isBillingInfoOpen, setIsBillingInfoOpen] = useState(false);
+  const [stripeConfigured, setStripeConfigured] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/payment-config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data) {
+          setStripeConfigured(Boolean(data.stripeConfigured));
+        }
+      })
+      .catch(() => {
+        if (active) setStripeConfigured(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const formatSafeDate = (raw?: string | null): string => {
+    if (!raw) return '—';
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString();
+  };
 
   // Profile Form State - clean empty defaults for new students
   const [fullName, setFullName] = useState(currentUser?.name || '');
@@ -249,13 +256,14 @@ export const StudentDashboardPage: React.FC = () => {
     }
   };
 
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSavingProfile(true);
-    updateUserProfile({ name: fullName, email, phone });
-    setTimeout(() => {
+    try {
+      await updateUserProfile({ name: fullName, email, phone });
+    } finally {
       setIsSavingProfile(false);
-    }, 400);
+    }
   };
 
   const handleSendVerificationEmail = async () => {
@@ -345,27 +353,7 @@ export const StudentDashboardPage: React.FC = () => {
     }
   };
 
-  const handleTopUpSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const amount = parseFloat(topUpAmount);
-    if (isNaN(amount) || amount <= 0) return;
-    const newBal = walletBalance + amount;
-    setWalletBalance(newBal);
-    const txn = {
-      id: `topup_${Date.now()}`,
-      amount,
-      createdAt: new Date().toISOString(),
-      description: 'Wallet Top-up (USD)'
-    };
-    const nextTopUps = [txn, ...walletTopUps];
-    setWalletTopUps(nextTopUps);
-    try {
-      localStorage.setItem('campusconnect_wallet_balance', newBal.toFixed(2));
-      localStorage.setItem('campusconnect_wallet_transactions', JSON.stringify(nextTopUps));
-    } catch {}
-    setIsTopUpModalOpen(false);
-    addToast('Funds Added', `$${amount.toFixed(2)} added to your wallet balance.`, 'success');
-  };
+  const paidSubmissionsCount = mySubmissions.filter(s => s.paymentStatus === 'PAYMENT_CONFIRMED').length;
 
   const userDisplayName = currentUser?.name?.trim() || 'Student';
   const userInitials = currentUser?.name
@@ -414,7 +402,7 @@ export const StudentDashboardPage: React.FC = () => {
               <span>Submissions</span>
             </button>
 
-            {/* Wallet Tab */}
+            {/* Billing Tab */}
             <button
               type="button"
               onClick={() => handleTabSwitch('WALLET')}
@@ -425,7 +413,7 @@ export const StudentDashboardPage: React.FC = () => {
               }`}
             >
               <Wallet className="w-4 h-4" />
-              <span>Wallet</span>
+              <span>Billing</span>
             </button>
 
             {/* Profile Tab */}
@@ -447,14 +435,14 @@ export const StudentDashboardPage: React.FC = () => {
           {/* Right Header Actions: $0.00 | + New post | User SD dropdown */}
           <div className="flex items-center gap-2.5 sm:gap-3.5 shrink-0">
             
-            {/* Wallet Balance Pill */}
+            {/* Verified Card Spend Pill */}
             <button
               type="button"
               onClick={() => handleTabSwitch('WALLET')}
               className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl border border-slate-200/90 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
             >
               <CreditCard className="w-3.5 h-3.5 text-slate-400" />
-              <span>${walletBalance.toFixed(2)}</span>
+              <span>${totalSpent.toFixed(2)} paid</span>
             </button>
 
             {/* + New post Button */}
@@ -913,7 +901,7 @@ export const StudentDashboardPage: React.FC = () => {
                             <span>•</span>
                             <span>${sub.paymentAmount || 6}.00</span>
                             <span>•</span>
-                            <span>{new Date(sub.submittedAt).toLocaleDateString()}</span>
+                            <span>{formatSafeDate(sub.submittedAt)}</span>
                           </div>
                         </div>
                       </div>
@@ -954,24 +942,23 @@ export const StudentDashboardPage: React.FC = () => {
           
           <div>
             <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-950 tracking-tight">
-              My Wallet
+              Billing & Payments
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 mt-1">
-              Top up to pay for submissions instantly.
+              Direct per-submission Stripe card checkout ($6.00 USD per featured post).
             </p>
           </div>
 
-          {/* Available Balance Card matching Image 4 */}
           <div className="bg-[#FAF7F2] rounded-3xl p-6 sm:p-8 border border-[#EADBBE]/80 shadow-2xs space-y-6 max-w-3xl">
             
             <div className="flex items-start justify-between">
               <div className="space-y-1.5">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-[#97641E]">
-                  AVAILABLE BALANCE
+                  TOTAL VERIFIED CARD SPEND
                 </div>
                 <div className="text-3xl sm:text-4xl font-extrabold text-slate-900 tracking-tight">
                   <span className="text-2xl font-bold text-slate-500 mr-1.5">USD</span>
-                  {walletBalance.toFixed(2)}
+                  {totalSpent.toFixed(2)}
                 </div>
               </div>
 
@@ -980,30 +967,41 @@ export const StudentDashboardPage: React.FC = () => {
               </div>
             </div>
 
-            {/* + Top up wallet Button */}
-            <div>
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={() => setIsTopUpModalOpen(true)}
+                onClick={handleNewPost}
                 className="px-5 py-2.5 rounded-xl bg-[#C28B38] hover:bg-[#A97529] active:scale-98 text-white font-bold text-xs sm:text-sm shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
               >
                 <Plus className="w-4 h-4 stroke-[3]" />
-                <span>Top up wallet</span>
+                <span>Start a $6.00 Post</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsBillingInfoOpen(true)}
+                className="px-4 py-2.5 rounded-xl border border-[#EADBBE] bg-white hover:bg-[#FDF9F2] text-[#97641E] font-bold text-xs sm:text-sm transition-colors cursor-pointer"
+              >
+                Payment Gateway Info
               </button>
             </div>
 
-            {/* Bottom 2 metrics: Total added & Total spent */}
-            <div className="pt-6 border-t border-[#EADBBE]/60 grid grid-cols-2 gap-4">
+            <div className="pt-6 border-t border-[#EADBBE]/60 grid grid-cols-2 sm:grid-cols-3 gap-4">
               <div>
-                <div className="text-xs text-slate-500 font-medium">Total added</div>
-                <div className="text-sm font-bold text-slate-900 mt-0.5">
-                  USD {Math.max(walletBalance, walletTopUps.reduce((s, t) => s + t.amount, 0)).toFixed(2)}
-                </div>
+                <div className="text-xs text-slate-500 font-medium">Per-post fee</div>
+                <div className="text-sm font-bold text-slate-900 mt-0.5">USD 6.00</div>
               </div>
               <div>
-                <div className="text-xs text-slate-500 font-medium">Total spent</div>
+                <div className="text-xs text-slate-500 font-medium">Paid submissions</div>
+                <div className="text-sm font-bold text-slate-900 mt-0.5">{paidSubmissionsCount}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-500 font-medium">Stripe checkout</div>
                 <div className="text-sm font-bold text-slate-900 mt-0.5">
-                  USD {totalSpent.toFixed(2)}
+                  {stripeConfigured === null
+                    ? 'Checking...'
+                    : stripeConfigured
+                      ? 'Active'
+                      : 'Activates on live hosting'}
                 </div>
               </div>
             </div>
@@ -1012,31 +1010,26 @@ export const StudentDashboardPage: React.FC = () => {
 
           {/* Transaction History Section */}
           {(() => {
-            const unifiedTxns = [
-              ...walletTopUps.map(t => ({
-                id: t.id,
-                title: t.description,
-                subtitle: 'Wallet Credit',
-                amount: `+$${t.amount.toFixed(2)} USD`,
-                isCredit: true,
-                date: t.createdAt
-              })),
-              ...mySubmissions
-                .filter(s => s.paymentStatus === 'PAYMENT_CONFIRMED')
-                .map(s => ({
-                  id: `subpay_${s.id}`,
-                  title: `Featured Post — ${s.universityName || 'Campus Community'}`,
-                  subtitle: s.paymentReference ? `Stripe Ref: ${s.paymentReference}` : 'Stripe Card Checkout',
-                  amount: `-$${(s.paymentAmount || 6).toFixed(2)} USD`,
-                  isCredit: false,
-                  date: s.submittedAt
-                }))
-            ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+            const unifiedTxns = mySubmissions
+              .filter(s => s.paymentStatus === 'PAYMENT_CONFIRMED' || s.paymentStatus === 'PAYMENT_PENDING')
+              .map(s => ({
+                id: `subpay_${s.id}`,
+                title: `Featured Post — ${s.universityName || 'Campus Community'}`,
+                subtitle: s.paymentReference
+                  ? `Stripe Ref: ${s.paymentReference}`
+                  : s.paymentStatus === 'PAYMENT_PENDING'
+                    ? 'Awaiting Stripe confirmation'
+                    : 'Stripe Card Checkout',
+                amount: `$${(s.paymentAmount || 6).toFixed(2)} USD`,
+                isConfirmed: s.paymentStatus === 'PAYMENT_CONFIRMED',
+                date: s.submittedAt
+              }))
+              .sort((a, b) => (new Date(b.date).getTime() || 0) - (new Date(a.date).getTime() || 0));
 
             return (
               <div className="space-y-3.5 max-w-3xl">
                 <h2 className="text-base font-bold text-slate-950 tracking-tight">
-                  Transaction history
+                  Payment history
                 </h2>
 
                 {unifiedTxns.length === 0 ? (
@@ -1045,7 +1038,7 @@ export const StudentDashboardPage: React.FC = () => {
                       <FileText className="w-6 h-6" />
                     </div>
                     <p className="text-xs text-slate-400 font-medium pt-1">
-                      No transactions yet
+                      No verified Stripe payments yet
                     </p>
                   </div>
                 ) : (
@@ -1055,13 +1048,13 @@ export const StudentDashboardPage: React.FC = () => {
                         <div className="min-w-0">
                           <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">{tx.title}</div>
                           <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2">
-                            <span>{tx.subtitle}</span>
+                            <span className="truncate">{tx.subtitle}</span>
                             <span>•</span>
-                            <span>{new Date(tx.date).toLocaleDateString()}</span>
+                            <span>{formatSafeDate(tx.date)}</span>
                           </div>
                         </div>
                         <span className={`text-xs sm:text-sm font-extrabold font-mono shrink-0 ${
-                          tx.isCredit ? 'text-emerald-600' : 'text-slate-900'
+                          tx.isConfirmed ? 'text-emerald-700' : 'text-amber-700'
                         }`}>
                           {tx.amount}
                         </span>
@@ -1407,76 +1400,61 @@ export const StudentDashboardPage: React.FC = () => {
       )}
 
       {/* ========================================================================= */}
-      {/* 7. TOP UP WALLET MODAL                                                    */}
+      {/* 7. BILLING & STRIPE CHECKOUT INFO MODAL                                   */}
       {/* ========================================================================= */}
-      {isTopUpModalOpen && (
+      {isBillingInfoOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-200 relative animate-in zoom-in-95 duration-200">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl border border-slate-200 relative animate-in zoom-in-95 duration-200 space-y-4">
             <button
-              onClick={() => setIsTopUpModalOpen(false)}
+              onClick={() => setIsBillingInfoOpen(false)}
               className="absolute top-5 right-5 p-1 rounded-full text-slate-400 hover:text-slate-600 hover:bg-slate-100"
             >
               <X className="w-5 h-5" />
             </button>
 
-            <div className="flex items-center gap-3 mb-3">
+            <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-2xl bg-amber-50 text-amber-700 flex items-center justify-center">
-                <Wallet className="w-5 h-5" />
+                <CreditCard className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="text-base font-bold text-slate-950">Top up Wallet</h3>
-                <p className="text-xs text-slate-500">Pay for post submissions seamlessly</p>
+                <h3 className="text-base font-bold text-slate-950">Direct Stripe Checkout</h3>
+                <p className="text-xs text-slate-500">Per-submission payment processing</p>
               </div>
             </div>
 
-            <form onSubmit={handleTopUpSubmit} className="space-y-4 pt-2">
-              <div className="grid grid-cols-3 gap-2">
-                {['6.00', '12.00', '24.00'].map((amt) => (
-                  <button
-                    key={amt}
-                    type="button"
-                    onClick={() => setTopUpAmount(amt)}
-                    className={`py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
-                      topUpAmount === amt
-                        ? 'bg-[#FBF6ED] border-[#C28B38] text-[#9A6A24]'
-                        : 'border-slate-200 hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    ${amt}
-                  </button>
-                ))}
-              </div>
+            <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 text-xs text-slate-600 space-y-2 leading-relaxed">
+              <p>
+                CampusConnect processes the <strong>$6.00 USD</strong> feature submission fee directly per post using server-verified Stripe PaymentIntents rather than storing pre-funded wallet balances.
+              </p>
+              <p>
+                Gateway Status:{' '}
+                <strong className="text-slate-900">
+                  {stripeConfigured
+                    ? 'Live Stripe API configured'
+                    : 'Awaiting live Stripe keys on hosting provider'}
+                </strong>
+              </p>
+            </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                  OR ENTER CUSTOM AMOUNT (USD)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="1.00"
-                  value={topUpAmount}
-                  onChange={(e) => setTopUpAmount(e.target.value)}
-                  className="w-full bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-sm text-slate-900 focus:outline-none focus:border-[#C28B38] focus:ring-1 focus:ring-[#C28B38]"
-                />
-              </div>
-
-              <div className="pt-2 flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setIsTopUpModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 text-xs font-bold text-white bg-[#C28B38] hover:bg-[#A97529] rounded-xl shadow-xs transition-colors cursor-pointer"
-                >
-                  Add ${parseFloat(topUpAmount || '0').toFixed(2)} to Wallet
-                </button>
-              </div>
-            </form>
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setIsBillingInfoOpen(false)}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsBillingInfoOpen(false);
+                  handleNewPost();
+                }}
+                className="px-5 py-2 text-xs font-bold text-white bg-[#C28B38] hover:bg-[#A97529] rounded-xl shadow-xs transition-colors cursor-pointer"
+              >
+                Choose Campus
+              </button>
+            </div>
           </div>
         </div>
       )}

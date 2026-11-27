@@ -10,7 +10,8 @@ import {
   InstagramAccount,
   InstagramPost,
   Comment,
-  Conversation
+  Conversation,
+  UserPreferences
 } from '../types';
 import { VERIFIED_UNIVERSITIES, findUniversityBySlug, findUniversityById } from '../data/universities';
 import { processSubmissionPayment } from '../lib/payment';
@@ -89,31 +90,59 @@ interface AppContextType {
   isMobileSidebarOpen: boolean;
   setMobileSidebarOpen: (open: boolean) => void;
 
-  // Legacy compat aliases
+  // Workspace Instagram & Meta Graph Integration
   business: BusinessAccount;
   updateBusiness: (updates: Partial<BusinessAccount>) => void;
   accounts: InstagramAccount[];
+  refreshAccounts: () => Promise<InstagramAccount[]>;
+  metaOAuthConfig: {
+    configured: boolean;
+    callbackUrl: string;
+    webhookUrl: string;
+    requiredScopes: string[];
+    graphApiVersion: string;
+  } | null;
   comments: Comment[];
+  syncComments: (accountId?: string) => Promise<void>;
   conversations: Conversation[];
+  syncConversations: (accountId?: string) => Promise<void>;
   posts: InstagramPost[];
+  refreshPosts: () => Promise<void>;
+  uploadMediaFile: (dataUrl: string) => Promise<{ url: string; previewUrl: string; mediaKind: 'IMAGE' | 'VIDEO' }>;
+  createPost: (payload: {
+    accountId: string;
+    mediaType: InstagramPost['mediaType'];
+    mediaUrls: string[];
+    caption: string;
+    hashtags?: string;
+    status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED';
+    scheduledFor?: string;
+    publishNow?: boolean;
+  }) => Promise<InstagramPost>;
+  updatePost: (id: string, payload: Partial<InstagramPost>) => Promise<InstagramPost>;
+  deletePost: (id: string) => Promise<void>;
+  publishPostNow: (id: string) => Promise<InstagramPost>;
   selectedConversationId: string | null;
   setSelectedConversationId: (id: string | null) => void;
-  markConversationRead: (id: string) => void;
-  toggleImportantConversation: (id: string) => void;
-  archiveConversation: (id: string) => void;
-  markAllNotificationsRead: () => void;
+  markConversationRead: (id: string) => Promise<void>;
+  toggleImportantConversation: (id: string) => Promise<void>;
+  archiveConversation: (id: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
   selectedAccount: InstagramAccount | null;
   selectedAccountId: string;
   setSelectedAccountId: (id: string) => void;
   isOAuthModalOpen: boolean;
   setOAuthModalOpen: (open: boolean) => void;
-  disconnectAccount: (id: string) => void;
+  disconnectAccount: (id: string) => Promise<void>;
   connectAccount: (data: Partial<InstagramAccount>) => void;
-  refreshAccount: (id: string) => void;
-  replyToComment: (id: string, text: string) => void;
-  hideComment: (id: string) => void;
-  deleteComment: (id: string) => void;
-  sendMessage: (convId: string, text: string) => void;
+  refreshAccount: (id: string) => Promise<void>;
+  replyToComment: (id: string, text: string) => Promise<void>;
+  hideComment: (id: string) => Promise<void>;
+  deleteComment: (id: string) => Promise<void>;
+  sendMessage: (convId: string, text: string, attachment?: { url: string; type?: 'image' | 'video' | 'file' }) => Promise<void>;
+  preferences: UserPreferences | null;
+  savePreferences: (prefs: Partial<UserPreferences>) => Promise<void>;
+  deleteUserAccount: (currentPassword: string) => Promise<void>;
   clearCampusDraft: (slug: string) => void;
   clearAllStudentDrafts: () => void;
 }
@@ -454,24 +483,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const existing = getUniversityBySlug(slug);
     if (existing) return existing;
 
-    const clean = slug.replace(/^@/, '').replace(/^\/ig\//, '').replace(/^\/u\//, '').replace(/^\/university\//, '');
+    const clean = slug.replace(/^@/, '').replace(/^\/ig\//, '').replace(/^\/u\//, '').replace(/^\/university\//, '').trim();
+    const isValidDocId = /^[a-zA-Z0-9_-]{2,128}$/.test(clean);
+    const compactSuffix = clean.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const prefixedDocId = compactSuffix.length >= 2 ? `uni_${compactSuffix}` : '';
 
-    // 1. Check Firestore directly
-    try {
-      const directSnap = await getDoc(doc(db, 'universities', clean));
-      if (directSnap.exists()) {
-        const uni = { ...directSnap.data(), id: directSnap.id, slug: (directSnap.data() as any).slug || directSnap.id } as University;
-        addOrUpdateCampus(uni);
-        return uni;
+    // 1. Check Firestore directly (only for valid Firestore document IDs)
+    if (isValidDocId) {
+      try {
+        const directSnap = await getDoc(doc(db, 'universities', clean));
+        if (directSnap.exists()) {
+          const uni = { ...directSnap.data(), id: directSnap.id, slug: (directSnap.data() as any).slug || directSnap.id } as University;
+          addOrUpdateCampus(uni);
+          return uni;
+        }
+        if (prefixedDocId && prefixedDocId !== clean) {
+          const directSnapPrefixed = await getDoc(doc(db, 'universities', prefixedDocId));
+          if (directSnapPrefixed.exists()) {
+            const uni = { ...directSnapPrefixed.data(), id: directSnapPrefixed.id, slug: (directSnapPrefixed.data() as any).slug || directSnapPrefixed.id } as University;
+            addOrUpdateCampus(uni);
+            return uni;
+          }
+        }
+      } catch (fsErr) {
+        console.warn('Firestore direct fetch notice:', fsErr);
       }
-      const directSnapPrefixed = await getDoc(doc(db, 'universities', 'uni_' + clean.replace(/[^a-z0-9]/g, '')));
-      if (directSnapPrefixed.exists()) {
-        const uni = { ...directSnapPrefixed.data(), id: directSnapPrefixed.id, slug: (directSnapPrefixed.data() as any).slug || directSnapPrefixed.id } as University;
-        addOrUpdateCampus(uni);
-        return uni;
-      }
-    } catch (fsErr) {
-      console.warn('Firestore direct fetch notice:', fsErr);
     }
 
     // 2. Fall back to backend route
@@ -1182,7 +1218,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    const finalUrl = (instagramPostUrl || '').trim() || `https://www.instagram.com/p/CC_${Date.now().toString(36)}/`;
+    const finalUrl = (instagramPostUrl || '').trim();
+    if (!finalUrl) {
+      addToast('Missing URL', 'A verified Instagram post URL is required.', 'error');
+      return;
+    }
 
     const sub = submissions.find((s) => s.id === submissionId);
     if (!sub) return;
@@ -1198,21 +1238,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               updatedAt: new Date().toISOString()
             }
           : s
-      )
-    );
-
-    const handleLower = (sub.universityInstagramHandle || '').replace(/^@/, '').toLowerCase();
-    setAccounts((prev) =>
-      prev.map((a) =>
-        a.username.replace(/^@/, '').toLowerCase() === handleLower
-          ? {
-              ...a,
-              mediaCount: (a.mediaCount || 0) + 1,
-              reach28d: (a.reach28d || 0) + 150,
-              impressions28d: (a.impressions28d || 0) + 210,
-              interactions28d: (a.interactions28d || 0) + 24
-            }
-          : a
       )
     );
 
@@ -1238,283 +1263,477 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const markNotificationRead = (id: string) => {
     setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+    fetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+      credentials: 'include'
+    }).catch(() => {});
   };
 
   const unreadNotificationsCount = useMemo(() => {
     return notifications.filter((n) => !n.read).length;
   }, [notifications]);
 
-  // Compatibility state & handlers for Instagram workspace
+  // Workspace state backed by SQLite + Meta Graph API
   const [isMobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [accounts, setAccounts] = useState<InstagramAccount[]>(() => {
-    try {
-      const stored = localStorage.getItem('campusconnect_instagram_accounts');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed)) {
-          return parsed.filter(a => a.id !== 'ig_moreheadstate_official');
-        }
-      }
-    } catch {}
-    return [];
-  });
-
+  const [accounts, setAccounts] = useState<InstagramAccount[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string>('all');
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
-  const [comments, setComments] = useState<Comment[]>(() => {
-    try {
-      const stored = localStorage.getItem('campusconnect_instagram_comments');
-      if (stored) return JSON.parse(stored);
-    } catch {}
-    return [];
-  });
-  const [conversations, setConversations] = useState<Conversation[]>(() => {
-    try {
-      const stored = localStorage.getItem('campusconnect_instagram_conversations');
-      if (stored) return JSON.parse(stored);
-    } catch {}
-    return [];
-  });
+  const [comments, setComments] = useState<Comment[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [posts, setPosts] = useState<InstagramPost[]>([]);
+  const [preferences, setPreferences] = useState<UserPreferences | null>(null);
+  const [metaOAuthConfig, setMetaOAuthConfig] = useState<AppContextType['metaOAuthConfig']>(null);
 
-  // Sync Instagram accounts only when authenticated (requires server session)
+  const refreshAccounts = useCallback(async (): Promise<InstagramAccount[]> => {
+    try {
+      const r = await fetch('/api/instagram/accounts', { credentials: 'include' });
+      if (!r.ok) return [];
+      const d = await r.json();
+      const list = Array.isArray(d.accounts) ? (d.accounts as InstagramAccount[]) : [];
+      setAccounts(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const refreshPosts = useCallback(async () => {
+    try {
+      const qs = selectedAccountId && selectedAccountId !== 'all'
+        ? `?accountId=${encodeURIComponent(selectedAccountId)}`
+        : '';
+      const r = await fetch(`/api/instagram/posts${qs}`, { credentials: 'include' });
+      if (!r.ok) return;
+      const d = await r.json();
+      if (Array.isArray(d.posts)) {
+        setPosts(d.posts);
+      }
+    } catch {}
+  }, [selectedAccountId]);
+
+  const refreshWorkspaceData = useCallback(async () => {
+    const qs = selectedAccountId && selectedAccountId !== 'all'
+      ? `?accountId=${encodeURIComponent(selectedAccountId)}`
+      : '';
+    try {
+      const [cmtRes, convRes, notifRes, prefRes] = await Promise.all([
+        fetch(`/api/instagram/comments${qs}`, { credentials: 'include' }),
+        fetch(`/api/instagram/conversations${qs}`, { credentials: 'include' }),
+        fetch(`/api/notifications${qs}`, { credentials: 'include' }),
+        fetch('/api/users/preferences', { credentials: 'include' })
+      ]);
+      if (cmtRes.ok) {
+        const d = await cmtRes.json();
+        if (Array.isArray(d.comments)) setComments(d.comments);
+      }
+      if (convRes.ok) {
+        const d = await convRes.json();
+        if (Array.isArray(d.conversations)) setConversations(d.conversations);
+      }
+      if (notifRes.ok) {
+        const d = await notifRes.json();
+        if (Array.isArray(d.notifications)) {
+          setNotifications(prev => {
+            const subNotifs = prev.filter(n => Boolean(n.relatedSubmissionId));
+            const mergedMap = new Map<string, NotificationItem>();
+            [...d.notifications, ...subNotifs].forEach((n: NotificationItem) => mergedMap.set(n.id, n));
+            return Array.from(mergedMap.values());
+          });
+        }
+      }
+      if (prefRes.ok) {
+        const d = await prefRes.json();
+        if (d.preferences) setPreferences(d.preferences);
+      }
+    } catch {}
+  }, [selectedAccountId]);
+
   useEffect(() => {
-    if (!isAuthenticated && !verifiedAdminSession) return;
-    fetch('/api/instagram/accounts', { credentials: 'include' })
+    fetch('/api/instagram/oauth/config', { credentials: 'include' })
       .then(r => r.ok ? r.json() : null)
       .then(d => {
-        if (d && Array.isArray(d.accounts) && d.accounts.length > 0) {
-          setAccounts(prev => {
-            const merged = new Map<string, InstagramAccount>();
-            prev.forEach(a => merged.set(a.username.toLowerCase(), a));
-            d.accounts.forEach((a: InstagramAccount) => merged.set(a.username.toLowerCase(), a));
-            return Array.from(merged.values());
+        if (d) {
+          setMetaOAuthConfig({
+            configured: Boolean(d.configured),
+            callbackUrl: String(d.callbackUrl || ''),
+            webhookUrl: String(d.webhookUrl || ''),
+            requiredScopes: Array.isArray(d.requiredScopes) ? d.requiredScopes : [],
+            graphApiVersion: String(d.graphApiVersion || 'v21.0')
           });
         }
       })
       .catch(() => {});
-  }, [isAuthenticated, verifiedAdminSession]);
+  }, []);
 
-  // Synchronize accounts to localStorage
+  // Load authenticated user/admin Instagram workspace data from server
+  useEffect(() => {
+    if (!isAuthenticated && !verifiedAdminSession) {
+      setAccounts([]);
+      setPosts([]);
+      setComments([]);
+      setConversations([]);
+      return;
+    }
+    void refreshAccounts();
+    void refreshPosts();
+    void refreshWorkspaceData();
+  }, [isAuthenticated, verifiedAdminSession, refreshAccounts, refreshPosts, refreshWorkspaceData]);
+
+  // Clear legacy client-side IG caches if present
   useEffect(() => {
     try {
-      localStorage.setItem('campusconnect_instagram_accounts', JSON.stringify(accounts));
+      localStorage.removeItem('campusconnect_instagram_accounts');
+      localStorage.removeItem('campusconnect_instagram_comments');
+      localStorage.removeItem('campusconnect_instagram_conversations');
     } catch {}
-  }, [accounts]);
+  }, []);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem('campusconnect_instagram_comments', JSON.stringify(comments));
-    } catch {}
-  }, [comments]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('campusconnect_instagram_conversations', JSON.stringify(conversations));
-    } catch {}
-  }, [conversations]);
-
-  // Derive Instagram posts from real published submissions
-  const derivedPosts = useMemo<InstagramPost[]>(() => {
-    return submissions
-      .filter(s => s.publishingStatus === 'PUBLISHED')
-      .map(s => ({
-        id: `post_${s.id}`,
-        accountId: accounts.find(a => a.username.replace(/^@/, '').toLowerCase() === (s.universityInstagramHandle || '').replace(/^@/, '').toLowerCase())?.id || s.universityId,
-        accountUsername: (s.universityInstagramHandle || '@campusconnect').replace(/^@/, ''),
-        mediaType: 'IMAGE',
-        mediaUrls: [s.watermarkedImagePath || s.originalImagePath].filter(Boolean),
-        caption: s.caption || '',
-        status: 'PUBLISHED',
-        publishedAt: s.publishedAt || s.updatedAt,
-        likesCount: 0,
-        commentsCount: 0,
-        sharesCount: 0,
-        savesCount: 0,
-        reach: 150,
-        impressions: 210,
-        engagementRate: 0
-      }));
-  }, [submissions, accounts]);
-
-  const connectAccount = (data: Partial<InstagramAccount>) => {
-    const handle = (data.username || 'instagram_account').replace(/^@/, '');
-    const title = data.displayName || handle.charAt(0).toUpperCase() + handle.slice(1);
-    const matchedUni = selectedUniversity || entryUniversityContext;
-    const newAccount: InstagramAccount = {
-      id: 'ig_' + Date.now(),
-      businessId: 'biz_' + Date.now(),
-      username: handle,
-      displayName: title,
-      profilePictureUrl: data.profilePictureUrl || 'https://images.unsplash.com/photo-1541339907198-e08756dedf3f?auto=format&fit=crop&w=400&q=80',
-      accountType: data.accountType || 'BUSINESS',
-      followersCount: data.followersCount || 0,
-      followingCount: data.followingCount || 0,
-      mediaCount: data.mediaCount || 0,
-      reach28d: data.reach28d || 0,
-      impressions28d: data.impressions28d || 0,
-      interactions28d: data.interactions28d || 0,
-      status: 'CONNECTED',
-      connectedAt: new Date().toISOString(),
-      tokenExpiresAt: new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString(),
-      permissions: ['instagram_basic', 'instagram_manage_comments', 'instagram_manage_messages', 'direct_publish']
-    };
-    setAccounts(prev => {
-      const updated = [newAccount, ...prev.filter(a => a.username.toLowerCase() !== handle.toLowerCase() && a.id !== 'ig_moreheadstate_official')];
-      try {
-        localStorage.setItem('campusconnect_instagram_accounts', JSON.stringify(updated));
-      } catch {}
-      return updated;
+  const uploadMediaFile = async (dataUrl: string) => {
+    const res = await fetch('/api/instagram/posts/upload', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dataUrl })
     });
-    setSelectedAccountId(newAccount.id);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Media upload failed.');
+    }
+    return {
+      url: String(data.url),
+      previewUrl: String(data.previewUrl || data.url),
+      mediaKind: (data.mediaKind === 'VIDEO' ? 'VIDEO' : 'IMAGE') as 'IMAGE' | 'VIDEO'
+    };
+  };
 
-    fetch('/api/instagram/accounts', {
+  const createPost = async (payload: {
+    accountId: string;
+    mediaType: InstagramPost['mediaType'];
+    mediaUrls: string[];
+    caption: string;
+    hashtags?: string;
+    status: 'DRAFT' | 'SCHEDULED' | 'PUBLISHED';
+    scheduledFor?: string;
+    publishNow?: boolean;
+  }): Promise<InstagramPost> => {
+    const res = await fetch('/api/instagram/posts', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data.post) {
+      setPosts(prev => [data.post, ...prev.filter(p => p.id !== data.post.id)]);
+    }
+    if (!res.ok) {
+      throw new Error(data.message || 'Failed to save or publish post.');
+    }
+    addToast(
+      data.post.status === 'PUBLISHED'
+        ? 'Published to Instagram'
+        : data.post.status === 'SCHEDULED'
+          ? 'Post Scheduled'
+          : 'Draft Saved',
+      data.post.status === 'PUBLISHED'
+        ? `Confirmed on @${data.post.accountUsername} (ID: ${data.post.igMediaId || 'recorded'}).`
+        : data.post.status === 'SCHEDULED'
+          ? `Scheduled for ${new Date(data.post.scheduledFor).toLocaleString()}.`
+          : 'Post draft saved securely to database.',
+      'success'
+    );
+    return data.post;
+  };
+
+  const updatePost = async (id: string, payload: Partial<InstagramPost>): Promise<InstagramPost> => {
+    const res = await fetch(`/api/instagram/posts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || 'Failed to update post.');
+    setPosts(prev => prev.map(p => (p.id === id ? data.post : p)));
+    addToast('Post Updated', 'Changes saved.', 'success');
+    return data.post;
+  };
+
+  const deletePost = async (id: string) => {
+    const res = await fetch(`/api/instagram/posts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Delete Failed', data.message || 'Could not delete post.', 'error');
+      throw new Error(data.message || 'Could not delete post.');
+    }
+    setPosts(prev => prev.filter(p => p.id !== id));
+    addToast('Post Deleted', 'Removed from your queue.', 'info');
+  };
+
+  const publishPostNow = async (id: string): Promise<InstagramPost> => {
+    const res = await fetch(`/api/instagram/posts/${encodeURIComponent(id)}/publish`, {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data.post) {
+      setPosts(prev => prev.map(p => (p.id === id ? data.post : p)));
+    }
+    if (!res.ok) {
+      addToast('Publishing Failed', data.message || 'Instagram did not confirm publishing.', 'error');
+      throw new Error(data.message || 'Publishing failed.');
+    }
+    addToast('Published to Instagram', `Confirmed on @${data.post.accountUsername}.`, 'success');
+    void refreshAccounts();
+    return data.post;
+  };
+
+  const connectAccount = (_data: Partial<InstagramAccount>) => {
+    setOAuthModalOpen(true);
+  };
+
+  const refreshAccount = async (id: string) => {
+    const res = await fetch(`/api/instagram/accounts/${encodeURIComponent(id)}/refresh`, {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data.account) {
+      setAccounts(prev => prev.map(a => (a.id === id ? data.account : a)));
+    }
+    if (!res.ok) {
+      addToast('Token / Sync Issue', data.message || 'Could not verify Meta OAuth token.', 'error');
+      return;
+    }
+    addToast('Instagram Synced', `@${data.account.username} health & token verified.`, 'success');
+  };
+
+  const disconnectAccount = async (id: string) => {
+    const res = await fetch(`/api/instagram/accounts/${encodeURIComponent(id)}/disconnect`, {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Disconnect Failed', data.message || 'Unable to disconnect account.', 'error');
+      return;
+    }
+    setAccounts(prev => prev.map(a => (a.id === id ? data.account : a)));
+    addToast('Account Disconnected', 'Access token revoked and account disconnected.', 'info');
+  };
+
+  const syncComments = async (accountId?: string) => {
+    const targetId = accountId || (selectedAccountId !== 'all' ? selectedAccountId : accounts.find(a => a.status === 'CONNECTED')?.id);
+    if (!targetId) {
+      addToast('Select Account', 'Choose a connected Instagram account to sync comments.', 'info');
+      return;
+    }
+    const res = await fetch('/api/instagram/comments/sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: targetId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Sync Failed', data.message || 'Could not fetch comments from Meta Graph API.', 'error');
+      return;
+    }
+    await refreshWorkspaceData();
+    addToast('Comments Synced', `Synchronized ${data.count ?? 0} comment(s) from Instagram.`, 'success');
+  };
+
+  const syncConversations = async (accountId?: string) => {
+    const targetId = accountId || (selectedAccountId !== 'all' ? selectedAccountId : accounts.find(a => a.status === 'CONNECTED')?.id);
+    if (!targetId) {
+      addToast('Select Account', 'Choose a connected Instagram account to sync messages.', 'info');
+      return;
+    }
+    const res = await fetch('/api/instagram/conversations/sync', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: targetId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Sync Failed', data.message || 'Could not fetch conversations from Meta Graph API.', 'error');
+      return;
+    }
+    await refreshWorkspaceData();
+    addToast('Inbox Synced', `Synchronized ${data.count ?? 0} conversation(s) from Instagram.`, 'success');
+  };
+
+  const markConversationRead = async (id: string) => {
+    setConversations(prev => prev.map(c => (c.id === id ? { ...c, unreadCount: 0 } : c)));
+    await fetch(`/api/instagram/conversations/${encodeURIComponent(id)}/read`, {
+      method: 'POST',
+      credentials: 'include'
+    }).catch(() => {});
+  };
+
+  const toggleImportantConversation = async (id: string) => {
+    const target = conversations.find(c => c.id === id);
+    if (!target) return;
+    const nextVal = !target.isImportant;
+    setConversations(prev => prev.map(c => (c.id === id ? { ...c, isImportant: nextVal } : c)));
+    await fetch(`/api/instagram/conversations/${encodeURIComponent(id)}/flags`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isImportant: nextVal })
+    }).catch(() => {});
+  };
+
+  const archiveConversation = async (id: string) => {
+    const target = conversations.find(c => c.id === id);
+    if (!target) return;
+    const nextVal = !target.isArchived;
+    setConversations(prev => prev.map(c => (c.id === id ? { ...c, isArchived: nextVal } : c)));
+    await fetch(`/api/instagram/conversations/${encodeURIComponent(id)}/flags`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isArchived: nextVal })
+    }).catch(() => {});
+  };
+
+  const replyToComment = async (id: string, text: string) => {
+    const cleanText = text.trim();
+    if (!cleanText) return;
+    const res = await fetch(`/api/instagram/comments/${encodeURIComponent(id)}/reply`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: cleanText })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Reply Failed', data.message || 'Meta Graph API rejected the comment reply.', 'error');
+      throw new Error(data.message || 'Reply failed');
+    }
+    if (data.comment) {
+      setComments(prev => prev.map(c => (c.id === id ? data.comment : c)));
+    }
+    addToast('Reply Published', 'Your comment reply is live on Instagram.', 'success');
+  };
+
+  const hideComment = async (id: string) => {
+    const target = comments.find(c => c.id === id);
+    const hide = target ? target.status !== 'HIDDEN' : true;
+    const res = await fetch(`/api/instagram/comments/${encodeURIComponent(id)}/hide`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hide })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Action Failed', data.message || 'Could not update comment visibility on Instagram.', 'error');
+      return;
+    }
+    if (data.comment) {
+      setComments(prev => prev.map(c => (c.id === id ? data.comment : c)));
+    }
+    addToast(hide ? 'Comment Hidden' : 'Comment Restored', 'Comment visibility updated on Instagram.', 'info');
+  };
+
+  const deleteComment = async (id: string) => {
+    const res = await fetch(`/api/instagram/comments/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Delete Failed', data.message || 'Could not delete comment on Instagram.', 'error');
+      return;
+    }
+    setComments(prev => prev.filter(c => c.id !== id));
+    addToast('Comment Deleted', 'Comment removed from Instagram and moderation queue.', 'info');
+  };
+
+  const sendMessage = async (
+    convId: string,
+    text: string,
+    attachment?: { url: string; type?: 'image' | 'video' | 'file' }
+  ) => {
+    const cleanText = text.trim();
+    if (!cleanText && !attachment?.url) return;
+    const res = await fetch(`/api/instagram/conversations/${encodeURIComponent(convId)}/messages`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        ...newAccount,
-        universityId: matchedUni?.id,
-        universityName: matchedUni?.name
+        text: cleanText,
+        ...(attachment?.url ? { attachmentUrl: attachment.url, attachmentType: attachment.type || 'image' } : {})
       })
-    })
-      .then(r => r.ok ? r.json() : null)
-      .then(res => {
-        if (res?.account) {
-          setAccounts(prev => prev.map(a => a.username.toLowerCase() === res.account.username.toLowerCase() ? res.account : a));
-          setSelectedAccountId(res.account.id);
-        }
-      })
-      .catch(() => {});
-
-    addToast('Account Connected', `@${handle} connected and ready for direct Instagram management.`, 'success');
-  };
-
-  const refreshAccount = (id: string) => {
-    const nextExpiry = new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString();
-    let targetUsername = '';
-    setAccounts(prev => prev.map(a => {
-      if (a.id === id) {
-        targetUsername = a.username;
-        return { ...a, status: 'CONNECTED', tokenExpiresAt: nextExpiry };
-      }
-      return a;
-    }));
-    fetch(`/api/instagram/accounts/${encodeURIComponent(id)}/refresh`, {
-      method: 'POST',
-      credentials: 'include'
-    }).catch(() => {});
-    addToast('Instagram Synced', `@${targetUsername || 'account'} connection refreshed for 60 days.`, 'success');
-  };
-
-  const disconnectAccount = (id: string) => {
-    setAccounts(prev => {
-      const updated = prev.filter(a => a.id !== id);
-      try {
-        localStorage.setItem('campusconnect_instagram_accounts', JSON.stringify(updated));
-      } catch {}
-      return updated;
     });
-    fetch(`/api/instagram/accounts/${encodeURIComponent(id)}/disconnect`, {
-      method: 'POST',
-      credentials: 'include'
-    }).catch(() => {});
-    addToast('Account Disconnected', 'Instagram account has been disconnected.', 'info');
-  };
-
-  const markConversationRead = (id: string) => {
-    setConversations(prev => prev.map(c => c.id === id ? { ...c, unreadCount: 0 } : c));
-  };
-
-  const toggleImportantConversation = (id: string) => {
-    setConversations(prev => prev.map(c => c.id === id ? { ...c, isImportant: !c.isImportant } : c));
-  };
-
-  const archiveConversation = (id: string) => {
-    setConversations(prev => prev.map(c => c.id === id ? { ...c, isArchived: !c.isArchived } : c));
-  };
-
-  const replyToComment = (id: string, text: string) => {
-    const cleanText = text.trim();
-    if (!cleanText) return;
-    const activeHandle = accounts.find(a => a.id === selectedAccountId)?.username || accounts[0]?.username || 'campusconnect';
-    setComments(prev => prev.map(c => c.id === id ? {
-      ...c,
-      status: 'REPLIED',
-      replies: [
-        ...(c.replies || []),
-        {
-          id: 'rep_' + Date.now(),
-          fromAccount: activeHandle,
-          text: cleanText,
-          createdAt: new Date().toISOString()
-        }
-      ]
-    } : c));
-    addToast('Reply Posted', 'Your comment reply has been recorded.', 'success');
-  };
-
-  const hideComment = (id: string) => {
-    let wasHidden = false;
-    setComments(prev => prev.map(c => {
-      if (c.id !== id) return c;
-      if (c.status === 'HIDDEN') {
-        wasHidden = true;
-        return { ...c, status: c.replies && c.replies.length > 0 ? 'REPLIED' : 'UNANSWERED' };
-      }
-      return { ...c, status: 'HIDDEN' };
-    }));
-    addToast(
-      wasHidden ? 'Comment Restored' : 'Comment Hidden',
-      wasHidden ? 'Comment is visible again in your queue.' : 'Comment visibility updated.',
-      'info'
-    );
-  };
-
-  const deleteComment = (id: string) => {
-    setComments(prev => prev.filter(c => c.id !== id));
-    addToast('Comment Removed', 'Comment deleted from moderation queue.', 'info');
-  };
-
-  const sendMessage = (convId: string, text: string) => {
-    const cleanText = text.trim();
-    if (!cleanText) return;
-    setConversations(prev => prev.map(c => c.id === convId ? {
-      ...c,
-      lastMessage: cleanText,
-      lastMessageTime: 'Just now',
-      unreadCount: 0,
-      messages: [
-        ...c.messages,
-        {
-          id: 'dm_' + Date.now(),
-          conversationId: convId,
-          sender: 'BUSINESS',
-          text: cleanText,
-          createdAt: new Date().toISOString(),
-          read: true
-        }
-      ]
-    } : c));
-  };
-
-  const markAllNotificationsRead = () => {
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-  };
-
-  const [businessNameOverride, setBusinessNameOverride] = useState<string>(() => {
-    try {
-      return localStorage.getItem('campusconnect_business_name') || '';
-    } catch {
-      return '';
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      await refreshWorkspaceData();
+      addToast('Delivery Failed', data.message || 'Could not send Direct Message via Meta.', 'error');
+      throw new Error(data.message || 'Failed to send message.');
     }
-  });
+    await refreshWorkspaceData();
+  };
+
+  const markAllNotificationsRead = async () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    await fetch('/api/notifications/read-all', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: selectedAccountId !== 'all' ? selectedAccountId : undefined })
+    }).catch(() => {});
+  };
+
+  const savePreferences = async (prefs: Partial<UserPreferences>) => {
+    const res = await fetch('/api/users/preferences', {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(prefs)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      addToast('Save Failed', data.message || 'Could not save preferences.', 'error');
+      throw new Error(data.message || 'Failed to save preferences');
+    }
+    setPreferences(data.preferences);
+    addToast('Preferences Saved', 'Notification preferences saved to database.', 'success');
+  };
+
+  const deleteUserAccount = async (currentPassword: string) => {
+    const res = await fetch('/api/users/account', {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.message || 'Could not delete account.');
+    }
+    setCurrentUser(null);
+    setAccounts([]);
+    setPosts([]);
+    setComments([]);
+    setConversations([]);
+    navigateTo('/');
+    addToast('Account Deleted', 'Your account and workspace data were permanently removed.', 'info');
+  };
+
+  const [businessNameOverride, setBusinessNameOverride] = useState<string>('');
 
   const updateBusiness = (updates: Partial<BusinessAccount>) => {
     if (updates.name !== undefined) {
       setBusinessNameOverride(updates.name);
-      try {
-        localStorage.setItem('campusconnect_business_name', updates.name);
-      } catch {}
+      if (currentUser) {
+        updateUserProfile({ name: updates.name });
+      }
     }
   };
 
@@ -1528,7 +1747,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     onboardingCompleted: true
   };
 
-  const activeAccount = accounts.find(a => a.id === selectedAccountId) || accounts[0] || null;
+  const activeAccount =
+    selectedAccountId === 'all'
+      ? null
+      : accounts.find(a => a.id === selectedAccountId) || accounts[0] || null;
 
   const contextValue = useMemo<AppContextType>(() => ({
     currentRoute,
@@ -1582,9 +1804,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     business,
     updateBusiness,
     accounts,
+    refreshAccounts,
+    metaOAuthConfig,
     comments,
+    syncComments,
     conversations,
-    posts: derivedPosts,
+    syncConversations,
+    posts,
+    refreshPosts,
+    uploadMediaFile,
+    createPost,
+    updatePost,
+    deletePost,
+    publishPostNow,
     selectedConversationId,
     setSelectedConversationId,
     markConversationRead,
@@ -1603,6 +1835,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     hideComment,
     deleteComment,
     sendMessage,
+    preferences,
+    savePreferences,
+    deleteUserAccount,
     clearCampusDraft,
     clearAllStudentDrafts
   }), [
@@ -1639,13 +1874,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isMobileSidebarOpen,
     business,
     accounts,
+    refreshAccounts,
+    metaOAuthConfig,
     comments,
     conversations,
-    derivedPosts,
+    posts,
+    refreshPosts,
     selectedConversationId,
     activeAccount,
     selectedAccountId,
     isOAuthModalOpen,
+    preferences,
     clearCampusDraft,
     clearAllStudentDrafts
   ]);

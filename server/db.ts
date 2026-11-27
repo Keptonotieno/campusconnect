@@ -14,7 +14,14 @@ import {
   UniversityEmailEventType,
   ResendDomainStatus,
   SmtpConnectionDiagnostic,
-  EmailDiagnosticReport
+  EmailDiagnosticReport,
+  InstagramPost,
+  Comment,
+  Conversation,
+  DirectMessage,
+  NotificationItem,
+  InsightsSnapshotPoint,
+  UserPreferences
 } from '../src/types';
 import { VERIFIED_UNIVERSITIES, findUniversityBySlug } from '../src/data/universities';
 import { sqliteStorage } from './sqlite';
@@ -114,6 +121,8 @@ class Database {
       } else if (!verifyPasswordConstantTime(envAdminPass, existing.passwordHash, existing.salt).valid) {
         sqliteStorage.updateAdminPassword(existing.id, hash, salt);
         sqliteStorage.deleteAdminSessionsForAdmin(existing.id);
+      } else if ((existing.failedLoginCount || 0) > 0 || existing.lockedUntil) {
+        sqliteStorage.recordAdminFailedLogin(existing.id, 0, null);
       }
     }
   }
@@ -182,8 +191,8 @@ class Database {
     id: string;
     ownerUid: string;
     universityId?: string;
-    mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
-    ext: 'jpg' | 'png' | 'webp';
+    mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'video/mp4';
+    ext: 'jpg' | 'png' | 'webp' | 'mp4';
     sizeBytes: number;
     sha256: string;
     isPublic: boolean;
@@ -738,9 +747,92 @@ class Database {
     return { usd };
   }
 
-  // Instagram Accounts (Stored in SQLite — operates directly without external Meta API integration)
-  public getInstagramAccounts(): InstagramAccount[] {
-    return sqliteStorage.getAllInstagramAccounts();
+  // Instagram Accounts (Stored in SQLite with encrypted OAuth tokens at rest)
+  public getInstagramAccounts(ownerUid?: string): InstagramAccount[] {
+    return sqliteStorage.getAllInstagramAccounts(ownerUid);
+  }
+
+  public getInstagramAccountById(id: string): InstagramAccount | null {
+    return sqliteStorage.getInstagramAccountById(id);
+  }
+
+  public connectInstagramAccountFromMeta(
+    data: {
+      ownerUid: string;
+      igUserId: string;
+      pageId: string;
+      username: string;
+      displayName: string;
+      profilePictureUrl?: string;
+      accountType: 'BUSINESS' | 'CREATOR';
+      followersCount: number | null;
+      followingCount: number | null;
+      mediaCount: number | null;
+      permissions: string[];
+      accessToken: string;
+      expiresInSeconds: number;
+      universityId?: string;
+      universityName?: string;
+    },
+    actorEmail: string,
+    actorRole: 'Admin' | 'Student'
+  ): InstagramAccount {
+    const cleanHandle = (data.username || '').trim().replace(/^@/, '');
+    if (!cleanHandle) {
+      throw new Error('Instagram username from Meta Graph API is required.');
+    }
+
+    const existing = sqliteStorage
+      .getAllInstagramAccounts(data.ownerUid)
+      .find(a => a.igUserId === data.igUserId || a.username.toLowerCase() === cleanHandle.toLowerCase());
+
+    const safePictureCheck = validateSafeHttpUrl(data.profilePictureUrl || '');
+    const resolvedPictureUrl =
+      (safePictureCheck.valid && safePictureCheck.normalized) ||
+      existing?.profilePictureUrl ||
+      '';
+
+    const nowIso = new Date().toISOString();
+    const account: InstagramAccount = {
+      id: existing?.id || `ig_${crypto.randomBytes(6).toString('hex')}`,
+      ownerUid: data.ownerUid,
+      businessId: data.pageId,
+      igUserId: data.igUserId,
+      pageId: data.pageId,
+      username: cleanHandle,
+      displayName: (data.displayName || cleanHandle).slice(0, 80),
+      profilePictureUrl: resolvedPictureUrl,
+      accountType: data.accountType || 'BUSINESS',
+      followersCount: data.followersCount,
+      followingCount: data.followingCount,
+      mediaCount: data.mediaCount,
+      reach28d: existing?.reach28d ?? null,
+      impressions28d: existing?.impressions28d ?? null,
+      interactions28d: existing?.interactions28d ?? null,
+      status: 'CONNECTED',
+      authMode: 'META_OAUTH',
+      connectedAt: existing?.connectedAt || nowIso,
+      tokenExpiresAt: new Date(Date.now() + (data.expiresInSeconds || 60 * 24 * 3600) * 1000).toISOString(),
+      lastSyncedAt: nowIso,
+      syncError: undefined,
+      permissions: data.permissions || [],
+      ...(data.universityId ? { universityId: data.universityId } : existing?.universityId ? { universityId: existing.universityId } : {}),
+      ...(data.universityName ? { universityName: data.universityName } : existing?.universityName ? { universityName: existing.universityName } : {})
+    };
+
+    sqliteStorage.upsertInstagramAccount(account, data.accessToken);
+
+    this.logAudit({
+      actorUid: data.ownerUid,
+      actorEmail,
+      actorRole,
+      action: 'INSTAGRAM_OAUTH_CONNECTED',
+      targetType: 'USER',
+      targetId: account.id,
+      details: `Connected Meta OAuth Instagram account @${account.username} (IG ID: ${account.igUserId})`
+    });
+
+    return account;
   }
 
   public connectInstagramAccount(
@@ -749,25 +841,22 @@ class Database {
     actorRole: 'Admin' | 'Student' = 'Admin',
     actorUid = 'admin'
   ): InstagramAccount {
+    if (actorRole !== 'Admin') {
+      throw new Error('Connecting an Instagram Business account requires completing official Meta OAuth authorization.');
+    }
     const cleanHandle = (data.username || '').trim().replace(/^@/, '');
     if (!cleanHandle || !/^[a-zA-Z0-9._]{2,40}$/.test(cleanHandle)) {
       throw new Error('Valid Instagram username handle is required (2-40 characters, letters/numbers/._).');
     }
     const existing = sqliteStorage.getAllInstagramAccounts().find(
       a => a.username.toLowerCase() === cleanHandle.toLowerCase()
-    ) as (InstagramAccount & { ownerUid?: string; universityId?: string; universityName?: string }) | undefined;
-
-    if (existing && actorRole !== 'Admin') {
-      if (!existing.ownerUid || existing.ownerUid !== actorUid) {
-        throw new Error('This Instagram account belongs to another workspace or campus administrator.');
-      }
-    }
+    );
 
     const safePictureCheck = validateSafeHttpUrl(data.profilePictureUrl || '');
     const resolvedPictureUrl =
       (safePictureCheck.valid && safePictureCheck.normalized) ||
       existing?.profilePictureUrl ||
-      'https://images.unsplash.com/photo-1541339907198-e08756dedf3f?auto=format&fit=crop&w=400&q=80';
+      '';
 
     const nowIso = new Date().toISOString();
     const displayTitle = (data.displayName?.trim() || existing?.displayName || cleanHandle
@@ -776,26 +865,27 @@ class Database {
       .map(s => s.charAt(0).toUpperCase() + s.slice(1))
       .join(' ') || cleanHandle).slice(0, 80);
 
-    const resolvedOwnerUid = existing?.ownerUid || data.ownerUid || (actorRole === 'Student' ? actorUid : undefined);
+    const resolvedOwnerUid = existing?.ownerUid || data.ownerUid || actorUid;
 
-    const account: InstagramAccount & { universityId?: string; universityName?: string; ownerUid?: string } = {
+    const account: InstagramAccount = {
       id: existing?.id || `ig_${crypto.randomBytes(5).toString('hex')}`,
-      businessId: existing?.businessId || data.businessId || `biz_${Date.now()}`,
+      ownerUid: resolvedOwnerUid,
+      businessId: existing?.businessId || data.businessId || `campus_${Date.now()}`,
       username: cleanHandle,
       displayName: displayTitle,
       profilePictureUrl: resolvedPictureUrl,
       accountType: data.accountType || existing?.accountType || 'BUSINESS',
-      followersCount: data.followersCount ?? existing?.followersCount ?? 0,
-      followingCount: data.followingCount ?? existing?.followingCount ?? 0,
-      mediaCount: data.mediaCount ?? existing?.mediaCount ?? 0,
-      reach28d: data.reach28d ?? existing?.reach28d ?? 0,
-      impressions28d: data.impressions28d ?? existing?.impressions28d ?? 0,
-      interactions28d: data.interactions28d ?? existing?.interactions28d ?? 0,
-      status: 'CONNECTED',
+      followersCount: existing?.followersCount ?? null,
+      followingCount: existing?.followingCount ?? null,
+      mediaCount: existing?.mediaCount ?? null,
+      reach28d: existing?.reach28d ?? null,
+      impressions28d: existing?.impressions28d ?? null,
+      interactions28d: existing?.interactions28d ?? null,
+      status: existing?.authMode === 'META_OAUTH' ? existing.status : 'DISCONNECTED',
+      authMode: existing?.authMode === 'META_OAUTH' ? 'META_OAUTH' : 'NOT_AUTHENTICATED',
       connectedAt: existing?.connectedAt || nowIso,
-      tokenExpiresAt: new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString(),
-      permissions: data.permissions || existing?.permissions || ['instagram_basic', 'instagram_manage_comments', 'instagram_manage_messages', 'direct_publish'],
-      ...(resolvedOwnerUid ? { ownerUid: resolvedOwnerUid } : {}),
+      tokenExpiresAt: existing?.tokenExpiresAt || '',
+      permissions: existing?.permissions || [],
       ...(data.universityId ? { universityId: data.universityId } : existing?.universityId ? { universityId: existing.universityId } : {}),
       ...(data.universityName ? { universityName: data.universityName } : existing?.universityName ? { universityName: existing.universityName } : {})
     };
@@ -806,10 +896,10 @@ class Database {
       actorUid,
       actorEmail,
       actorRole,
-      action: 'INSTAGRAM_CONNECTED',
+      action: 'INSTAGRAM_CAMPUS_HANDLE_LINKED',
       targetType: 'USER',
       targetId: account.id,
-      details: `Connected Instagram account @${account.username} (${account.accountType})`
+      details: `Admin linked campus Instagram handle @${account.username} (awaiting Meta OAuth authorization)`
     });
 
     return account;
@@ -821,16 +911,20 @@ class Database {
     actorRole: 'Admin' | 'Student' = 'Admin',
     actorUid = 'admin'
   ): InstagramAccount {
-    const accounts = sqliteStorage.getAllInstagramAccounts() as (InstagramAccount & { ownerUid?: string })[];
-    const acc = accounts.find(a => a.id === id || a.username === id);
+    const acc = sqliteStorage.getInstagramAccountById(id) ||
+      sqliteStorage.getAllInstagramAccounts().find(a => a.username === id) ||
+      null;
     if (!acc) {
       throw new Error('Instagram account not found.');
     }
     if (actorRole !== 'Admin' && acc.ownerUid !== actorUid) {
       throw new Error('Forbidden: you do not own this Instagram account.');
     }
-    acc.status = 'CONNECTED';
-    acc.tokenExpiresAt = new Date(Date.now() + 60 * 24 * 3600 * 1000).toISOString();
+    const hasToken = Boolean(sqliteStorage.getInstagramAccountToken(acc.id));
+    if (!hasToken || !acc.igUserId) {
+      throw new Error('No Meta OAuth token is active for this account. Complete Meta OAuth authorization to sync.');
+    }
+    acc.lastSyncedAt = new Date().toISOString();
     sqliteStorage.upsertInstagramAccount(acc);
 
     this.logAudit({
@@ -840,7 +934,7 @@ class Database {
       action: 'INSTAGRAM_SYNC_REFRESHED',
       targetType: 'USER',
       targetId: acc.id,
-      details: `Refreshed direct Instagram sync for @${acc.username}`
+      details: `Refreshed Instagram sync metadata for @${acc.username}`
     });
 
     return acc;
@@ -852,8 +946,7 @@ class Database {
     actorRole: 'Admin' | 'Student' = 'Admin',
     actorUid = 'admin'
   ): InstagramAccount {
-    const accounts = sqliteStorage.getAllInstagramAccounts() as (InstagramAccount & { ownerUid?: string })[];
-    const acc = accounts.find(a => a.id === id);
+    const acc = sqliteStorage.getInstagramAccountById(id);
     if (!acc) {
       throw new Error('Instagram account not found.');
     }
@@ -861,7 +954,9 @@ class Database {
       throw new Error('Forbidden: you do not own this Instagram account.');
     }
     acc.status = 'DISCONNECTED';
-    sqliteStorage.upsertInstagramAccount(acc);
+    acc.syncError = undefined;
+    // Clear encrypted OAuth access token upon disconnect
+    const saved = sqliteStorage.upsertInstagramAccount(acc, null);
 
     this.logAudit({
       actorUid,
@@ -870,10 +965,10 @@ class Database {
       action: 'INSTAGRAM_DISCONNECTED',
       targetType: 'USER',
       targetId: acc.id,
-      details: `Disconnected Instagram account @${acc.username}`
+      details: `Disconnected Instagram account @${acc.username} and revoked stored access token`
     });
 
-    return acc;
+    return saved;
   }
 
   private sanitizeUser(u: User & { passwordHash?: string; passwordSalt?: string }): User {
@@ -1240,14 +1335,14 @@ class Database {
     if (!sub) throw new Error(`Submission "${id}" not found.`);
 
     const trimmedUrl = (postUrl || '').trim();
-    let finalPostUrl = `https://www.instagram.com/p/CC_${crypto.randomBytes(4).toString('hex')}/`;
-    if (trimmedUrl) {
-      const check = validateSafeHttpUrl(trimmedUrl, { allowHttp: false });
-      if (!check.valid || !check.normalized) {
-        throw new Error(`Invalid Instagram post URL: ${check.reason}`);
-      }
-      finalPostUrl = check.normalized;
+    if (!trimmedUrl) {
+      throw new Error('A verified Instagram post permalink URL is required to mark this submission as published.');
     }
+    const check = validateSafeHttpUrl(trimmedUrl, { allowHttp: false });
+    if (!check.valid || !check.normalized) {
+      throw new Error(`Invalid Instagram post URL: ${check.reason}`);
+    }
+    const finalPostUrl = check.normalized;
     const normalizedHandle = (cleanHandle || sub.universityInstagramHandle || 'campusconnect').replace(/^@/, '');
 
     sub.publishingStatus = 'PUBLISHED';
@@ -1264,24 +1359,6 @@ class Database {
       if (wmId) sqliteStorage.markUploadedFilePublic(wmId);
     }
 
-    // Update linked Instagram account metrics if matched in SQLite
-    try {
-      const accounts = sqliteStorage.getAllInstagramAccounts();
-      const matched = accounts.find(
-        a => a.username.replace(/^@/, '').toLowerCase() === normalizedHandle.toLowerCase() ||
-             (a as any).universityId === sub.universityId
-      );
-      if (matched) {
-        matched.mediaCount = (matched.mediaCount || 0) + 1;
-        matched.reach28d = (matched.reach28d || 0) + 150;
-        matched.impressions28d = (matched.impressions28d || 0) + 210;
-        matched.interactions28d = (matched.interactions28d || 0) + 24;
-        sqliteStorage.upsertInstagramAccount(matched);
-      }
-    } catch {
-      // non-fatal metric sync
-    }
-
     this.logAudit({
       actorUid: 'admin',
       actorEmail,
@@ -1289,7 +1366,7 @@ class Database {
       action: 'POST_PUBLISHED_TO_INSTAGRAM',
       targetType: 'INSTAGRAM_POST',
       targetId: id,
-      details: `Admin published ${sub.studentDisplayName} to @${normalizedHandle}. URL: ${finalPostUrl}`
+      details: `Admin logged verified Instagram post for ${sub.studentDisplayName} to @${normalizedHandle}. URL: ${finalPostUrl}`
     });
 
     return sub;
@@ -1521,6 +1598,11 @@ class Database {
       const host = target.keys.smtpHost || '';
       return resendKey.trim().length > 0 || (sender.trim().length > 0 && host.trim().length > 0);
     }
+    if (id === 'meta_instagram') {
+      const appId = (process.env.META_APP_ID || target.keys.appId || '').trim();
+      const appSecret = (process.env.META_APP_SECRET || target.keys.appSecret || '').trim();
+      return appId.length > 0 && appSecret.length > 0;
+    }
     return Boolean(target.configured);
   }
 
@@ -1590,6 +1672,10 @@ class Database {
       const projectId = (mergedKeys.projectId || '').trim();
       const databaseId = (mergedKeys.databaseId || '').trim();
       isFullyConfigured = projectId.length > 0 && databaseId.length > 0;
+    } else if (id === 'meta_instagram') {
+      const appId = (mergedKeys.appId || process.env.META_APP_ID || '').trim();
+      const appSecret = (mergedKeys.appSecret || process.env.META_APP_SECRET || '').trim();
+      isFullyConfigured = appId.length > 0 && appSecret.length > 0;
     } else {
       isFullyConfigured = Object.values(mergedKeys).some(val => val.length > 0);
     }
@@ -1634,12 +1720,15 @@ class Database {
       if (!sec || !sec.startsWith('sk_')) {
         throw new Error('Valid Stripe Secret Key (sk_test_... or sk_live_...) is required.');
       }
+      const stripeController = new AbortController();
+      const stripeTimer = setTimeout(() => stripeController.abort(), 10000);
       const stripeRes = await fetch('https://api.stripe.com/v1/balance', {
         method: 'GET',
         headers: {
           'Authorization': `Bearer ${sec}`
-        }
-      });
+        },
+        signal: stripeController.signal
+      }).finally(() => clearTimeout(stripeTimer));
       if (!stripeRes.ok) {
         const stripeErr: any = await stripeRes.json().catch(() => ({}));
         throw new Error(`Stripe API handshake failed: ${stripeErr?.error?.message || `HTTP ${stripeRes.status}`}`);
@@ -1662,12 +1751,15 @@ class Database {
       const resendKey = envResendKey || (centralCfg.provider === 'RESEND' ? dbResendKey : '');
 
       if (resendKey) {
+        const resendController = new AbortController();
+        const resendTimer = setTimeout(() => resendController.abort(), 10000);
         const res = await fetch('https://api.resend.com/domains', {
           method: 'GET',
           headers: {
             'Authorization': `Bearer ${resendKey}`
-          }
-        });
+          },
+          signal: resendController.signal
+        }).finally(() => clearTimeout(resendTimer));
         const data: any = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(`Resend API handshake failed: ${data?.message || data?.error || `HTTP ${res.status}`}`);
@@ -1720,7 +1812,9 @@ class Database {
 
       const queryKey = apiKey ? `?key=${encodeURIComponent(apiKey)}` : '';
       const firestoreUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/test/connection${queryKey}`;
-      const fsRes = await fetch(firestoreUrl, { method: 'GET' });
+      const fsController = new AbortController();
+      const fsTimer = setTimeout(() => fsController.abort(), 10000);
+      const fsRes = await fetch(firestoreUrl, { method: 'GET', signal: fsController.signal }).finally(() => clearTimeout(fsTimer));
       const fsData: any = await fsRes.json().catch(() => ({}));
 
       if (fsRes.ok) {
@@ -1737,6 +1831,30 @@ class Database {
       } else {
         throw new Error(`Firebase handshake failed: ${fsData?.error?.message || `HTTP ${fsRes.status}`}`);
       }
+    } else if (id === 'meta_instagram') {
+      const appId = (target.keys.appId || process.env.META_APP_ID || '').trim();
+      const appSecret = (target.keys.appSecret || process.env.META_APP_SECRET || '').trim();
+      const ver = (target.keys.graphApiVersion || process.env.META_GRAPH_API_VERSION || 'v21.0').trim();
+      if (!appId || !appSecret) {
+        throw new Error('META_APP_ID and META_APP_SECRET are required to verify Meta Graph API connectivity.');
+      }
+      const graphBase = (process.env.META_GRAPH_BASE_URL || 'https://graph.facebook.com').replace(/\/+$/, '');
+      const metaController = new AbortController();
+      const metaTimer = setTimeout(() => metaController.abort(), 10000);
+      const tokenQs = new URLSearchParams({
+        client_id: appId,
+        client_secret: appSecret,
+        grant_type: 'client_credentials'
+      });
+      const metaRes = await fetch(`${graphBase}/${encodeURIComponent(ver)}/oauth/access_token?${tokenQs.toString()}`, {
+        method: 'GET',
+        signal: metaController.signal
+      }).finally(() => clearTimeout(metaTimer));
+      const metaData: any = await metaRes.json().catch(() => ({}));
+      if (!metaRes.ok || !metaData?.access_token) {
+        throw new Error(`Meta Graph API handshake failed: ${metaData?.error?.message || `HTTP ${metaRes.status}`}`);
+      }
+      handshakeDetail = `Live Meta Graph API (${ver}) App credentials verified for App ID ${appId}.`;
     } else {
       handshakeDetail = `Handshake connection with ${target.name} verified successfully.`;
     }

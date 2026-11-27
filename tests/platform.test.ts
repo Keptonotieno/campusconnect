@@ -1,0 +1,767 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+// Isolate SQLite + uploads directory BEFORE importing backend modules
+const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'campusconnect-audit-'));
+process.env.CAMPUSCONNECT_DATA_DIR = tempDataDir;
+process.env.DISABLE_AUTO_LISTEN = '1';
+process.env.DISABLE_BACKGROUND_SCHEDULER = '1';
+process.env.META_APP_ID = 'meta_test_app_12345';
+process.env.META_APP_SECRET = 'meta_test_secret_abcdef_987654';
+process.env.META_WEBHOOK_VERIFY_TOKEN = 'meta_verify_token_xyz';
+process.env.META_GRAPH_API_VERSION = 'v21.0';
+
+type MockBehavior = {
+  tokenExpired: boolean;
+  publishTransientFailuresRemaining: number;
+  publishPermanentFail: boolean;
+  insightsReturnMissingReach: boolean;
+};
+
+const mockState: MockBehavior = {
+  tokenExpired: false,
+  publishTransientFailuresRemaining: 0,
+  publishPermanentFail: false,
+  insightsReturnMissingReach: false
+};
+
+const recordedMetaCalls: Array<{ method: string; path: string; body?: any }> = [];
+
+function startMockMetaServer(): Promise<{ server: http.Server; baseUrl: string }> {
+  return new Promise(resolve => {
+    const server = http.createServer((req, res) => {
+      const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+      const chunks: Buffer[] = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let parsedBody: any = undefined;
+        try {
+          parsedBody = raw ? JSON.parse(raw) : undefined;
+        } catch {
+          parsedBody = raw;
+        }
+
+        recordedMetaCalls.push({
+          method: req.method || 'GET',
+          path: urlObj.pathname,
+          body: parsedBody
+        });
+
+        const sendJson = (status: number, data: any) => {
+          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(data));
+        };
+
+        // 1. OAuth short-lived & long-lived token exchange
+        if (urlObj.pathname.endsWith('/oauth/access_token')) {
+          const grantType = urlObj.searchParams.get('grant_type');
+          if (grantType === 'fb_exchange_token') {
+            return sendJson(200, {
+              access_token: 'EAAG_LONG_LIVED_TOKEN_XYZ',
+              expires_in: 5184000
+            });
+          }
+          return sendJson(200, {
+            access_token: 'EAAG_SHORT_LIVED_TOKEN_123',
+            expires_in: 3600
+          });
+        }
+
+        // 2. Discover Facebook Pages & linked Instagram Business account
+        if (urlObj.pathname.endsWith('/me/accounts')) {
+          return sendJson(200, {
+            data: [
+              {
+                id: 'fb_page_101',
+                name: 'Campus Connect Official',
+                access_token: 'EAAG_PAGE_ACCESS_TOKEN_A',
+                instagram_business_account: {
+                  id: 'ig_biz_17841400001',
+                  username: 'campus_biz_a',
+                  name: 'Campus Biz A',
+                  profile_picture_url: 'https://cdn.example.com/avatar-a.jpg',
+                  followers_count: 1420,
+                  follows_count: 210,
+                  media_count: 34
+                }
+              }
+            ]
+          });
+        }
+
+        // 3. Permissions introspection
+        if (urlObj.pathname.endsWith('/me/permissions')) {
+          return sendJson(200, {
+            data: [
+              { permission: 'instagram_basic', status: 'granted' },
+              { permission: 'instagram_content_publish', status: 'granted' },
+              { permission: 'instagram_manage_comments', status: 'granted' },
+              { permission: 'instagram_manage_insights', status: 'granted' },
+              { permission: 'instagram_manage_messages', status: 'granted' }
+            ]
+          });
+        }
+
+        // 4. Token expiry / Graph health check
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001') && req.method === 'GET') {
+          if (mockState.tokenExpired) {
+            return sendJson(401, {
+              error: {
+                message: 'Error validating access token: Session has expired.',
+                type: 'OAuthException',
+                code: 190
+              }
+            });
+          }
+          return sendJson(200, {
+            id: 'ig_biz_17841400001',
+            username: 'campus_biz_a',
+            name: 'Campus Biz A',
+            profile_picture_url: 'https://cdn.example.com/avatar-a.jpg',
+            followers_count: 1450,
+            follows_count: 215,
+            media_count: 35
+          });
+        }
+
+        // 5. Create Media Container
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001/media') && req.method === 'POST') {
+          if (mockState.publishTransientFailuresRemaining > 0) {
+            mockState.publishTransientFailuresRemaining--;
+            return sendJson(500, {
+              error: {
+                message: 'Temporary Graph server issue',
+                code: 2,
+                is_transient: true
+              }
+            });
+          }
+          if (mockState.publishPermanentFail) {
+            return sendJson(400, {
+              error: {
+                message: 'Media URL is not accessible or violates aspect ratio',
+                code: 9004,
+                is_transient: false
+              }
+            });
+          }
+          return sendJson(200, { id: 'container_9001' });
+        }
+
+        // 6. Container status polling
+        if (urlObj.pathname.endsWith('/container_9001') && req.method === 'GET') {
+          return sendJson(200, { status_code: 'FINISHED', status: 'Ready' });
+        }
+
+        // 7. Media publish
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001/media_publish') && req.method === 'POST') {
+          return sendJson(200, { id: 'ig_media_777001' });
+        }
+
+        // 8. Published media permalink
+        if (urlObj.pathname.endsWith('/ig_media_777001') && req.method === 'GET') {
+          return sendJson(200, {
+            id: 'ig_media_777001',
+            permalink: 'https://www.instagram.com/p/MockRealPost777/'
+          });
+        }
+
+        // 9. Sync media & comments
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001/media') && req.method === 'GET') {
+          return sendJson(200, {
+            data: [
+              {
+                id: 'ig_media_777001',
+                caption: 'Campus Launch Day!',
+                permalink: 'https://www.instagram.com/p/MockRealPost777/',
+                media_url: 'https://cdn.example.com/post.jpg',
+                comments: {
+                  data: [
+                    {
+                      id: 'ig_cmt_5001',
+                      text: 'When does orientation start?',
+                      username: 'student_curious',
+                      timestamp: new Date().toISOString(),
+                      hidden: false,
+                      replies: { data: [] }
+                    }
+                  ]
+                }
+              }
+            ]
+          });
+        }
+
+        // 10. Reply to comment
+        if (urlObj.pathname.endsWith('/ig_cmt_5001/replies') && req.method === 'POST') {
+          return sendJson(200, { id: 'ig_reply_8801' });
+        }
+
+        // 11. Hide / unhide or delete comment
+        if (urlObj.pathname.endsWith('/ig_cmt_5001')) {
+          if (req.method === 'POST' || req.method === 'DELETE') {
+            return sendJson(200, { success: true });
+          }
+        }
+
+        // 12. Conversations sync
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001/conversations') && req.method === 'GET') {
+          const nowIso = new Date().toISOString();
+          return sendJson(200, {
+            data: [
+              {
+                id: 'ig_thread_2001',
+                updated_time: nowIso,
+                participants: {
+                  data: [
+                    { id: 'ig_biz_17841400001', username: 'campus_biz_a' },
+                    { id: 'ig_cust_991', username: 'freshman_sam', name: 'Sam Rivera' }
+                  ]
+                },
+                messages: {
+                  data: [
+                    {
+                      id: 'ig_msg_1001',
+                      message: 'Hi! Are admissions spots still open?',
+                      from: { id: 'ig_cust_991', username: 'freshman_sam' },
+                      to: { data: [{ id: 'ig_biz_17841400001', username: 'campus_biz_a' }] },
+                      created_time: nowIso
+                    }
+                  ]
+                }
+              }
+            ]
+          });
+        }
+
+        // 13. Send DM
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001/messages') && req.method === 'POST') {
+          return sendJson(200, {
+            recipient_id: parsedBody?.recipient?.id || 'ig_cust_991',
+            message_id: `ig_sent_${crypto.randomBytes(3).toString('hex')}`
+          });
+        }
+
+        // 14. Insights
+        if (urlObj.pathname.endsWith('/ig_biz_17841400001/insights') && req.method === 'GET') {
+          const items: any[] = [
+            { name: 'impressions', values: [{ value: 4200 }] },
+            { name: 'profile_views', values: [{ value: 190 }] },
+            { name: 'accounts_engaged', values: [{ value: 0 }] }, // genuine zero!
+            { name: 'total_interactions', values: [{ value: 85 }] }
+          ];
+          if (!mockState.insightsReturnMissingReach) {
+            items.unshift({ name: 'reach', values: [{ value: 3100 }] });
+          }
+          return sendJson(200, { data: items });
+        }
+
+        return sendJson(404, { error: { message: `Unhandled mock Graph path: ${urlObj.pathname}` } });
+      });
+    });
+
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as any;
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+class CookieClient {
+  private cookies = new Map<string, string>();
+  constructor(private readonly baseUrl: string) {}
+
+  private cookieHeader(): string {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+
+  private captureCookies(res: Response) {
+    const getSetCookie = (res.headers as any).getSetCookie;
+    const rawList: string[] = typeof getSetCookie === 'function'
+      ? getSetCookie.call(res.headers)
+      : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')!] : []);
+
+    for (const raw of rawList) {
+      const pair = raw.split(';')[0];
+      const idx = pair.indexOf('=');
+      if (idx > 0) {
+        const name = pair.slice(0, idx).trim();
+        const val = pair.slice(idx + 1).trim();
+        if (!val || raw.toLowerCase().includes('max-age=0')) {
+          this.cookies.delete(name);
+        } else {
+          this.cookies.set(name, val);
+        }
+      }
+    }
+  }
+
+  async request(method: string, pathAndQuery: string, body?: any, extraHeaders: Record<string, string> = {}) {
+    const headers: Record<string, string> = {
+      Origin: this.baseUrl,
+      ...extraHeaders
+    };
+    const cookieStr = this.cookieHeader();
+    if (cookieStr) headers.Cookie = cookieStr;
+
+    let rawBody: string | undefined;
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      rawBody = typeof body === 'string' ? body : JSON.stringify(body);
+    }
+
+    const res = await fetch(`${this.baseUrl}${pathAndQuery}`, {
+      method,
+      headers,
+      body: rawBody,
+      redirect: 'manual'
+    });
+    this.captureCookies(res);
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, headers: res.headers, text, json };
+  }
+}
+
+// Tiny valid 1x1 transparent PNG
+const VALID_PNG_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+// Minimal valid MP4 header containing 'ftypisom' (>= 32 bytes)
+const VALID_MP4_BUFFER = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x18]),
+  Buffer.from('ftypisom', 'ascii'),
+  Buffer.from([0x00, 0x00, 0x02, 0x00]),
+  Buffer.from('isomiso2mp41', 'ascii'),
+  Buffer.from([0x00, 0x00, 0x00, 0x08]),
+  Buffer.from('mdat', 'ascii')
+]);
+const VALID_MP4_DATA_URL = `data:video/mp4;base64,${VALID_MP4_BUFFER.toString('base64')}`;
+
+test('CampusConnect End-to-End Platform Audit Suite', async t => {
+  const mockMeta = await startMockMetaServer();
+  process.env.META_GRAPH_BASE_URL = mockMeta.baseUrl;
+  process.env.META_OAUTH_BASE_URL = mockMeta.baseUrl;
+
+  const [{ app }, { sqliteStorage }, { processScheduledPostsTick }] = await Promise.all([
+    import('../server'),
+    import('../server/sqlite'),
+    import('../server/scheduler')
+  ]);
+
+  const appServer = await new Promise<http.Server>(resolve => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const appAddr = appServer.address() as any;
+  const appBaseUrl = `http://127.0.0.1:${appAddr.port}`;
+  process.env.APP_URL = appBaseUrl;
+
+  t.after(async () => {
+    await new Promise<void>(resolve => appServer.close(() => resolve()));
+    await new Promise<void>(resolve => mockMeta.server.close(() => resolve()));
+    fs.rmSync(tempDataDir, { recursive: true, force: true });
+  });
+
+  const userA = new CookieClient(appBaseUrl);
+  const userB = new CookieClient(appBaseUrl);
+  const anon = new CookieClient(appBaseUrl);
+
+  let connectedAccountId = '';
+  let uploadedPngUrl = '';
+  let uploadedPngFileId = '';
+  let createdPostId = '';
+  let syncedCommentId = '';
+  let syncedConvId = '';
+
+  await t.test('1. Auth, RBAC, CSRF Guard & Registration', async () => {
+    // Unauthenticated access blocked
+    const unauth = await anon.request('GET', '/api/instagram/accounts');
+    assert.equal(unauth.status, 401);
+
+    // Register User A & User B
+    const regA = await userA.request('POST', '/api/users/register', {
+      name: 'Alice Business',
+      email: 'alice@campus.edu',
+      password: 'StrongPassword#2026'
+    });
+    assert.equal(regA.status, 201);
+    assert.equal(regA.json?.success, true);
+
+    const regB = await userB.request('POST', '/api/users/register', {
+      name: 'Bob Competitor',
+      email: 'bob@campus.edu',
+      password: 'StrongPassword#2026'
+    });
+    assert.equal(regB.status, 201);
+    assert.equal(regB.json?.success, true);
+
+    // Cross-origin CSRF rejected
+    const csrfRes = await userA.request(
+      'PUT',
+      '/api/users/preferences',
+      { accountAlerts: false },
+      { Origin: 'https://evil-attacker.example' }
+    );
+    assert.equal(csrfRes.status, 403);
+  });
+
+  await t.test('2. Meta OAuth Initiation, State CSRF, Token Encryption & Lifecycle', async () => {
+    const cfgRes = await userA.request('GET', '/api/instagram/oauth/config');
+    assert.equal(cfgRes.status, 200);
+    assert.equal(cfgRes.json.configured, true);
+    assert.equal(cfgRes.json.hasAppSecret, true);
+    assert.equal(cfgRes.json.hasWebhookVerifyToken, true);
+
+    // Invalid state rejected at callback
+    const badCb = await anon.request('GET', '/api/instagram/oauth/callback?code=fake&state=tampered_state');
+    assert.equal(badCb.status, 400);
+    assert.match(badCb.text, /Invalid or expired OAuth state token/);
+
+    // Initiate valid OAuth state
+    const urlRes = await userA.request('GET', '/api/instagram/oauth/url');
+    assert.equal(urlRes.status, 200);
+    const parsedAuth = new URL(urlRes.json.authUrl);
+    const state = parsedAuth.searchParams.get('state');
+    assert.ok(state, 'OAuth URL must contain state');
+
+    // Complete callback with valid code & state
+    const cbRes = await anon.request('GET', `/api/instagram/oauth/callback?code=auth_code_ok&state=${encodeURIComponent(state!)}`);
+    assert.equal(cbRes.status, 200);
+    assert.match(cbRes.text, /Instagram Connected/);
+
+    // Single-use state replay rejected
+    const replayCb = await anon.request('GET', `/api/instagram/oauth/callback?code=auth_code_ok&state=${encodeURIComponent(state!)}`);
+    assert.equal(replayCb.status, 400);
+
+    // Verify account saved & access token NEVER exposed in API response or raw_json
+    const listA = await userA.request('GET', '/api/instagram/accounts');
+    assert.equal(listA.status, 200);
+    assert.equal(listA.json.accounts.length, 1);
+    const acct = listA.json.accounts[0];
+    connectedAccountId = acct.id;
+    assert.equal(acct.username, 'campus_biz_a');
+    assert.equal(acct.status, 'CONNECTED');
+    assert.equal(acct.authMode, 'META_OAUTH');
+    assert.equal((acct as any).accessToken, undefined);
+    assert.equal(JSON.stringify(acct).includes('EAAG_'), false);
+
+    // Multi-tenant isolation: User B sees 0 accounts and gets 403 accessing User A's account
+    const listB = await userB.request('GET', '/api/instagram/accounts');
+    assert.equal(listB.json.accounts.length, 0);
+    const crossHealth = await userB.request('GET', `/api/instagram/accounts/${connectedAccountId}/health`);
+    assert.equal(crossHealth.status, 403);
+
+    // Token expiry detection (Graph code 190) -> marks EXPIRED, then recovery on valid token
+    mockState.tokenExpired = true;
+    const expiredCheck = await userA.request('GET', `/api/instagram/accounts/${connectedAccountId}/health`);
+    assert.equal(expiredCheck.status, 200);
+    assert.equal(expiredCheck.json.tokenValid, false);
+    assert.equal(expiredCheck.json.account.status, 'EXPIRED');
+
+    mockState.tokenExpired = false;
+    const recovered = await userA.request('POST', `/api/instagram/accounts/${connectedAccountId}/refresh`);
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.json.account.status, 'CONNECTED');
+  });
+
+  await t.test('3. Media Upload Validation, Magic-Byte Security & Private Access Control', async () => {
+    // Reject HTML/script payload masquerading as PNG
+    const fakePng = `data:image/png;base64,${Buffer.from('<script>alert(1)</script>').toString('base64')}`;
+    const badUpload = await userA.request('POST', '/api/instagram/posts/upload', { dataUrl: fakePng });
+    assert.equal(badUpload.status, 400);
+
+    // Accept valid PNG
+    const goodPng = await userA.request('POST', '/api/instagram/posts/upload', { dataUrl: VALID_PNG_DATA_URL });
+    assert.equal(goodPng.status, 201);
+    assert.equal(goodPng.json.mediaKind, 'IMAGE');
+    uploadedPngUrl = goodPng.json.url;
+    uploadedPngFileId = goodPng.json.fileId;
+
+    // Accept valid MP4
+    const goodMp4 = await userA.request('POST', '/api/instagram/posts/upload', { dataUrl: VALID_MP4_DATA_URL });
+    assert.equal(goodMp4.status, 201);
+    assert.equal(goodMp4.json.mediaKind, 'VIDEO');
+    assert.equal(goodMp4.json.mimeType, 'video/mp4');
+
+    // Owner can fetch file, User B cannot
+    const ownerFetch = await userA.request('GET', uploadedPngUrl);
+    assert.equal(ownerFetch.status, 200);
+    const otherFetch = await userB.request('GET', uploadedPngUrl);
+    assert.equal(otherFetch.status, 403);
+  });
+
+  await t.test('4. Content Publishing, Background Scheduler, Concurrency Lock & Retries', async () => {
+    // Create Draft
+    const draftRes = await userA.request('POST', '/api/instagram/posts', {
+      accountId: connectedAccountId,
+      mediaType: 'IMAGE',
+      mediaUrls: [uploadedPngUrl],
+      caption: 'Draft campus spotlight',
+      hashtags: '#campus #launch',
+      status: 'DRAFT'
+    });
+    assert.equal(draftRes.status, 201);
+    assert.equal(draftRes.json.post.status, 'DRAFT');
+    createdPostId = draftRes.json.post.id;
+
+    // Update Draft & Schedule in future
+    const futureIso = new Date(Date.now() + 60_000).toISOString();
+    const editRes = await userA.request('PUT', `/api/instagram/posts/${createdPostId}`, {
+      caption: 'Scheduled campus spotlight',
+      status: 'SCHEDULED',
+      scheduledFor: futureIso
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.json.post.status, 'SCHEDULED');
+
+    // User B cannot edit/publish/delete User A's post
+    const crossEdit = await userB.request('PUT', `/api/instagram/posts/${createdPostId}`, { caption: 'Hijack' });
+    assert.equal(crossEdit.status, 403);
+
+    // Move scheduledFor to the past so scheduler picks it up; trigger 1 transient Meta 500 first
+    sqliteStorage.upsertInstagramPost({
+      ...editRes.json.post,
+      scheduledFor: new Date(Date.now() - 5000).toISOString()
+    });
+    mockState.publishTransientFailuresRemaining = 1;
+
+    const tick1 = await processScheduledPostsTick(appBaseUrl);
+    assert.equal(tick1.claimed, 1);
+    assert.equal(tick1.rescheduled, 1);
+    assert.equal(tick1.published, 0);
+
+    // Move nextRetryAt into the past and run two concurrent ticks -> atomic lock guarantees 1 publish
+    const retryingPost = sqliteStorage.getInstagramPostById(createdPostId)!;
+    assert.equal(retryingPost.retryCount, 1);
+    assert.equal(retryingPost.status, 'SCHEDULED');
+    sqliteStorage.upsertInstagramPost({
+      ...retryingPost,
+      nextRetryAt: new Date(Date.now() - 1000).toISOString()
+    });
+
+    const [tick2a, tick2b] = await Promise.all([
+      processScheduledPostsTick(appBaseUrl),
+      processScheduledPostsTick(appBaseUrl)
+    ]);
+    assert.equal(tick2a.published + tick2b.published, 1);
+
+    const publishedPost = sqliteStorage.getInstagramPostById(createdPostId)!;
+    assert.equal(publishedPost.status, 'PUBLISHED');
+    assert.equal(publishedPost.igMediaId, 'ig_media_777001');
+    assert.equal(publishedPost.igPermalink, 'https://www.instagram.com/p/MockRealPost777/');
+
+    // Permanent publish failure is never marked PUBLISHED
+    mockState.publishPermanentFail = true;
+    const failPubRes = await userA.request('POST', '/api/instagram/posts', {
+      accountId: connectedAccountId,
+      mediaType: 'IMAGE',
+      mediaUrls: [`https://cdn.example.com/bad-ratio-${uploadedPngFileId}.jpg`],
+      caption: 'Should fail cleanly',
+      publishNow: true
+    });
+    assert.equal(failPubRes.status, 400);
+    assert.equal(failPubRes.json.post.status, 'FAILED');
+    assert.match(failPubRes.json.post.failureReason, /Media URL is not accessible/);
+    mockState.publishPermanentFail = false;
+  });
+
+  await t.test('5. Comments Sync, Reply, Hide/Unhide & Delete', async () => {
+    const syncRes = await userA.request('POST', '/api/instagram/comments/sync', {
+      accountId: connectedAccountId
+    });
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.json.comments.length, 1);
+    syncedCommentId = syncRes.json.comments[0].id;
+    assert.equal(syncRes.json.comments[0].status, 'UNREPLIED');
+
+    // Reply
+    const replyRes = await userA.request('POST', `/api/instagram/comments/${syncedCommentId}/reply`, {
+      text: 'Orientation starts Monday at 9 AM!'
+    });
+    assert.equal(replyRes.status, 200);
+    assert.equal(replyRes.json.comment.status, 'REPLIED');
+    assert.equal(replyRes.json.comment.replies.length, 1);
+
+    // Hide & Unhide
+    const hideRes = await userA.request('POST', `/api/instagram/comments/${syncedCommentId}/hide`, { hide: true });
+    assert.equal(hideRes.status, 200);
+    assert.equal(hideRes.json.comment.status, 'HIDDEN');
+
+    const unhideRes = await userA.request('POST', `/api/instagram/comments/${syncedCommentId}/hide`, { hide: false });
+    assert.equal(unhideRes.status, 200);
+    assert.equal(unhideRes.json.comment.status, 'REPLIED');
+
+    // Cross-tenant delete blocked
+    const crossDel = await userB.request('DELETE', `/api/instagram/comments/${syncedCommentId}`);
+    assert.equal(crossDel.status, 403);
+
+    // Owner delete succeeds
+    const delRes = await userA.request('DELETE', `/api/instagram/comments/${syncedCommentId}`);
+    assert.equal(delRes.status, 200);
+  });
+
+  await t.test('6. Unified DM Inbox, Sending Replies & Meta 24h Window Enforcement', async () => {
+    const syncRes = await userA.request('POST', '/api/instagram/conversations/sync', {
+      accountId: connectedAccountId
+    });
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.json.conversations.length, 1);
+    syncedConvId = syncRes.json.conversations[0].id;
+
+    // Send DM within 24h window -> succeeds
+    const sendOk = await userA.request('POST', `/api/instagram/conversations/${syncedConvId}/messages`, {
+      text: 'Yes, admissions are open until Friday!'
+    });
+    assert.equal(sendOk.status, 201);
+    assert.equal(sendOk.json.message.status, 'SENT');
+
+    // Force customer lastCustomerMessageAt > 24h ago -> fails honestly with 400 and logs FAILED message
+    const convRecord = sqliteStorage.getInstagramConversationById(syncedConvId)!;
+    const oldPreview = convRecord.lastMessage;
+    sqliteStorage.upsertInstagramConversation({
+      ...convRecord,
+      lastCustomerMessageAt: new Date(Date.now() - 26 * 3600 * 1000).toISOString()
+    });
+
+    const sendExpired = await userA.request('POST', `/api/instagram/conversations/${syncedConvId}/messages`, {
+      text: 'Late follow-up should be rejected'
+    });
+    assert.equal(sendExpired.status, 400);
+    assert.match(sendExpired.json.message, /24-hour/);
+
+    const convAfterFail = sqliteStorage.getInstagramConversationById(syncedConvId)!;
+    assert.equal(convAfterFail.lastMessage, oldPreview); // Preview NOT overwritten by failed message
+    const failedMsg = convAfterFail.messages.find(m => m.status === 'FAILED');
+    assert.ok(failedMsg, 'Failed DM should be persisted with FAILED status');
+  });
+
+  await t.test('7. Meta Webhooks: Challenge Verification, HMAC Signature & Replay Dedup', async () => {
+    // Challenge check
+    const badVerify = await anon.request('GET', '/api/webhooks/meta?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=12345');
+    assert.equal(badVerify.status, 403);
+
+    const okVerify = await anon.request(
+      'GET',
+      `/api/webhooks/meta?hub.mode=subscribe&hub.verify_token=${process.env.META_WEBHOOK_VERIFY_TOKEN}&hub.challenge=challenge_ok_99`
+    );
+    assert.equal(okVerify.status, 200);
+    assert.equal(okVerify.text, 'challenge_ok_99');
+
+    // Webhook POST without valid HMAC fails with 401
+    const whPayload = JSON.stringify({
+      object: 'instagram',
+      entry: [
+        {
+          id: 'ig_biz_17841400001',
+          time: Math.floor(Date.now() / 1000),
+          changes: [
+            {
+              field: 'comments',
+              value: {
+                id: 'wh_cmt_901',
+                text: 'Webhook comment incoming!',
+                from: { username: 'webhook_fan' },
+                media: { id: 'ig_media_777001' }
+              }
+            }
+          ],
+          messaging: [
+            {
+              sender: { id: 'ig_cust_991', username: 'freshman_sam' },
+              recipient: { id: 'ig_biz_17841400001' },
+              timestamp: Date.now(),
+              message: {
+                mid: 'wh_mid_901',
+                text: 'Reopening 24h window via webhook!'
+              }
+            }
+          ]
+        }
+      ]
+    });
+
+    const badSig = await anon.request('POST', '/api/webhooks/meta', whPayload, {
+      'x-hub-signature-256': 'sha256=' + '0'.repeat(64)
+    });
+    assert.equal(badSig.status, 401);
+
+    const validSig = 'sha256=' + crypto.createHmac('sha256', process.env.META_APP_SECRET!).update(whPayload).digest('hex');
+    const firstDelivery = await anon.request('POST', '/api/webhooks/meta', whPayload, {
+      'x-hub-signature-256': validSig
+    });
+    assert.equal(firstDelivery.status, 200);
+    assert.equal(firstDelivery.json.processedEvents, 2);
+    assert.equal(firstDelivery.json.skippedDuplicates, 0);
+
+    // Replay identical webhook payload -> skipped cleanly
+    const replayDelivery = await anon.request('POST', '/api/webhooks/meta', whPayload, {
+      'x-hub-signature-256': validSig
+    });
+    assert.equal(replayDelivery.status, 200);
+    assert.equal(replayDelivery.json.processedEvents, 0);
+    assert.equal(replayDelivery.json.skippedDuplicates, 2);
+  });
+
+  await t.test('8. Insights (null vs 0 Distinction), Preferences Persistence & Account Deletion', async () => {
+    // Simulate unavailable reach while accounts_engaged is genuinely 0
+    mockState.insightsReturnMissingReach = true;
+    const insSync = await userA.request('POST', '/api/instagram/insights/sync', {
+      accountId: connectedAccountId
+    });
+    assert.equal(insSync.status, 200);
+
+    const insGet = await userA.request('GET', `/api/instagram/insights?accountId=${connectedAccountId}&range=28d`);
+    assert.equal(insGet.status, 200);
+    assert.equal(insGet.json.summary.followersCount, 1450);
+    assert.equal(insGet.json.summary.reach, null, 'Missing reach must remain null, never coerced to 0');
+    assert.equal(insGet.json.summary.accountsEngaged, 0, 'Genuine zero accounts_engaged must stay 0');
+    assert.equal(insGet.json.summary.impressions, 4200);
+
+    // Notifications persisted & mark read
+    const notifList = await userA.request('GET', '/api/notifications');
+    assert.equal(notifList.status, 200);
+    assert.ok(notifList.json.notifications.length >= 2);
+    const readAll = await userA.request('POST', '/api/notifications/read-all', {});
+    assert.equal(readAll.status, 200);
+
+    // Preferences round-trip
+    const prefPut = await userA.request('PUT', '/api/users/preferences', {
+      accountAlerts: false,
+      publishingAlerts: true
+    });
+    assert.equal(prefPut.status, 200);
+    const prefGet = await userA.request('GET', '/api/users/preferences');
+    assert.equal(prefGet.status, 200);
+    assert.equal(prefGet.json.preferences.accountAlerts, false);
+    assert.equal(prefGet.json.preferences.publishingAlerts, true);
+
+    // Disconnect account blocks publishing
+    const discRes = await userA.request('POST', `/api/instagram/accounts/${connectedAccountId}/disconnect`, {});
+    assert.equal(discRes.status, 200);
+    assert.equal(discRes.json.account.status, 'DISCONNECTED');
+
+    // User account deletion requires valid currentPassword & cascades cleanup
+    const badDel = await userA.request('DELETE', '/api/users/account', { currentPassword: 'WrongPassword!' });
+    assert.equal(badDel.status, 401);
+
+    const okDel = await userA.request('DELETE', '/api/users/account', { currentPassword: 'StrongPassword#2026' });
+    assert.equal(okDel.status, 200);
+
+    const afterDel = await userA.request('GET', '/api/users/me');
+    assert.equal(afterDel.status, 401);
+    assert.equal(sqliteStorage.getAllInstagramAccounts().length, 0);
+  });
+});

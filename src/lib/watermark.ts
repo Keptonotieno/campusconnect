@@ -26,9 +26,12 @@ export async function generateWatermarkedDerivative(
           return;
         }
 
-        // Set high-fidelity dimensions matching original
-        canvas.width = img.width;
-        canvas.height = img.height;
+        // Proportionally downscale ultra-high-res photos to prevent canvas limits & oversized uploads
+        const MAX_DIMENSION = 2048;
+        const maxOriginal = Math.max(img.width, img.height);
+        const scale = maxOriginal > MAX_DIMENSION ? MAX_DIMENSION / maxOriginal : 1;
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
 
         // 1. Draw unwatermarked original onto canvas
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
@@ -105,8 +108,14 @@ export async function generateWatermarkedDerivative(
         ctx.fillText(handleText, textX, badgeY + badgeHeight * 0.55);
         ctx.restore();
 
-        // 7. Export burned-in JPEG derivative
-        const watermarkedDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        // 7. Export burned-in JPEG derivative within safe payload size bounds
+        let watermarkedDataUrl = canvas.toDataURL('image/jpeg', 0.9);
+        if (watermarkedDataUrl.length > 6_500_000) {
+          watermarkedDataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        }
+        if (watermarkedDataUrl.length > 7_500_000) {
+          watermarkedDataUrl = canvas.toDataURL('image/jpeg', 0.7);
+        }
         resolve(watermarkedDataUrl);
       } catch (err) {
         reject(err);
