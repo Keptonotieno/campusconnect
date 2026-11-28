@@ -16,13 +16,16 @@ export const CommentsPage: React.FC = () => {
   const {
     comments,
     syncComments,
+    createManualComment,
     replyToComment,
     deleteComment,
     hideComment,
     selectedAccount,
     selectedAccountId,
     accounts,
-    setOAuthModalOpen
+    posts,
+    setOAuthModalOpen,
+    addToast
   } = useApp();
 
   const [filter, setFilter] = useState<'ALL' | 'UNREPLIED' | 'REPLIED' | 'FLAGGED' | 'HIDDEN'>('ALL');
@@ -30,6 +33,11 @@ export const CommentsPage: React.FC = () => {
   const [replyInputs, setReplyInputs] = useState<Record<string, string>>({});
   const [syncing, setSyncing] = useState(false);
   const [busyCommentId, setBusyCommentId] = useState<string | null>(null);
+  const [showAddComment, setShowAddComment] = useState(false);
+  const [newFromUser, setNewFromUser] = useState('');
+  const [newCommentText, setNewCommentText] = useState('');
+  const [newCommentPostId, setNewCommentPostId] = useState('');
+  const [addingComment, setAddingComment] = useState(false);
 
   const accountFiltered = comments.filter((c) => {
     if (selectedAccountId !== 'all' && selectedAccount && c.accountId !== selectedAccount.id) {
@@ -52,12 +60,41 @@ export const CommentsPage: React.FC = () => {
     return true;
   });
 
+  const targetAccount = selectedAccount || accounts.find(a => a.status === 'CONNECTED') || accounts[0] || null;
+  const targetAccountPosts = targetAccount ? posts.filter(p => p.accountId === targetAccount.id) : posts;
+
   const handleSync = async () => {
     setSyncing(true);
     try {
       await syncComments(selectedAccountId !== 'all' ? selectedAccount?.id : undefined);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleAddComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!targetAccount) {
+      addToast('Account Required', 'Connect an Instagram account first.', 'info');
+      return;
+    }
+    if (!newFromUser.trim() || !newCommentText.trim()) return;
+    setAddingComment(true);
+    try {
+      await createManualComment({
+        accountId: targetAccount.id,
+        fromUsername: newFromUser.trim().replace(/^@/, ''),
+        text: newCommentText.trim(),
+        postId: newCommentPostId || undefined
+      });
+      setNewFromUser('');
+      setNewCommentText('');
+      setNewCommentPostId('');
+      setShowAddComment(false);
+    } catch (err: any) {
+      addToast('Error', err?.message || 'Could not log comment.', 'error');
+    } finally {
+      setAddingComment(false);
     }
   };
 
@@ -105,7 +142,16 @@ export const CommentsPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowAddComment(v => !v)}
+            disabled={accounts.length === 0}
+            className="px-3.5 py-1.5 rounded-xl bg-[#1D64EC] hover:bg-blue-700 disabled:opacity-50 text-xs font-bold text-white flex items-center gap-1.5 shadow-2xs cursor-pointer"
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>Add Comment</span>
+          </button>
           <button
             type="button"
             onClick={handleSync}
@@ -120,6 +166,63 @@ export const CommentsPage: React.FC = () => {
           </span>
         </div>
       </div>
+
+      {/* Add Comment Panel */}
+      {showAddComment && targetAccount && (
+        <form onSubmit={handleAddComment} className="p-4 rounded-2xl bg-white border border-blue-200 shadow-xs space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-900">
+              Log Comment for @{targetAccount.username}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowAddComment(false)}
+              className="text-xs text-slate-400 hover:text-slate-600 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <input
+              type="text"
+              required
+              value={newFromUser}
+              onChange={(e) => setNewFromUser(e.target.value)}
+              placeholder="Commenter @username"
+              className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-mono text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+            />
+            <select
+              value={newCommentPostId}
+              onChange={(e) => setNewCommentPostId(e.target.value)}
+              className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+            >
+              <option value="">General account comment (optional post link)</option>
+              {targetAccountPosts.map(p => (
+                <option key={p.id} value={p.id}>
+                  {(p.caption || 'Untitled post').slice(0, 48)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              required
+              value={newCommentText}
+              onChange={(e) => setNewCommentText(e.target.value)}
+              placeholder="Enter comment text to moderate & reply to..."
+              className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+            />
+            <button
+              type="submit"
+              disabled={addingComment || !newFromUser.trim() || !newCommentText.trim()}
+              className="px-4 py-2 rounded-xl bg-[#1D64EC] hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+            >
+              {addingComment ? 'Saving...' : 'Save Comment'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-3">
@@ -160,8 +263,8 @@ export const CommentsPage: React.FC = () => {
           <h3 className="text-sm font-bold text-slate-900">No Comments Found</h3>
           <p className="text-xs text-slate-500 leading-relaxed">
             {accounts.length === 0
-              ? 'Connect your Instagram Business account to sync and moderate live comments.'
-              : 'Click "Sync Comments" to fetch recent comments from Instagram or adjust your filters.'}
+              ? 'Connect an Instagram Business or Creator account to manage and reply to comments.'
+              : 'Add a comment, click "Sync Comments", or adjust your filters.'}
           </p>
           {accounts.length === 0 && (
             <div className="pt-2">

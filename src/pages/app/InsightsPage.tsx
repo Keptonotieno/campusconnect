@@ -92,12 +92,19 @@ export const InsightsPage: React.FC = () => {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        addToast('Sync Failed', data.message || 'Could not retrieve insights from Meta Graph API.', 'error');
+        addToast('Sync Failed', data.message || 'Could not retrieve insights.', 'error');
         return;
       }
       await refreshAccounts();
       await loadInsights();
-      addToast('Insights Synced', 'Latest Instagram Graph API metrics stored.', 'success');
+      const targetAcct = accounts.find(a => a.id === targetId);
+      addToast(
+        'Insights Synced',
+        targetAcct?.authMode === 'MANUAL'
+          ? 'Workspace snapshot recorded.'
+          : 'Latest Instagram Graph API metrics stored.',
+        'success'
+      );
     } finally {
       setSyncing(false);
     }
@@ -147,7 +154,7 @@ export const InsightsPage: React.FC = () => {
         <div>
           <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">Instagram Insights &amp; Analytics</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Meta Graph API reach, impressions, profile activity, and audience metrics
+            Workspace reach, impressions, activity, and audience metrics
             {selectedAccountId === 'all'
               ? ' across all accounts'
               : activeAccount
@@ -192,7 +199,7 @@ export const InsightsPage: React.FC = () => {
           </div>
           <h3 className="text-sm font-bold text-slate-900">No Analytics Available</h3>
           <p className="text-xs text-slate-500 leading-relaxed">
-            Connect an Instagram Business or Creator account via Meta OAuth to retrieve real reach, impressions, profile views, and engagement insights.
+            Connect an Instagram Business or Creator account to track publishing activity, engagement resolution, and insight snapshots.
           </p>
           <div className="pt-2">
             <button
@@ -287,7 +294,7 @@ export const InsightsPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">Daily Reach &amp; Impressions Snapshots ({dateRange.toUpperCase()})</h3>
-                  <p className="text-xs text-slate-500">Recorded directly from Meta Graph API insight syncs</p>
+                  <p className="text-xs text-slate-500">Recorded from workspace and Graph API insight syncs</p>
                 </div>
                 <span className="text-[11px] font-mono text-[#1D64EC] bg-blue-50 px-2.5 py-0.5 rounded-full font-bold">
                   {snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'}
@@ -301,7 +308,7 @@ export const InsightsPage: React.FC = () => {
                     No daily insight snapshots recorded yet
                   </p>
                   <p className="text-[11px] text-slate-400 max-w-sm">
-                    Connect an account via Meta OAuth with <span className="font-mono">instagram_manage_insights</span> and click Sync Insights to populate historical daily metrics.
+                    Click Sync Insights above to record an initial snapshot for your connected Instagram account.
                   </p>
                 </div>
               ) : (

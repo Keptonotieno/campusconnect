@@ -39,6 +39,7 @@ export const DashboardPage: React.FC = () => {
     setOAuthModalOpen,
     navigateTo,
     disconnectAccount,
+    reconnectAccount,
     setSelectedUniversity,
     selectedUniversity,
     entryUniversityContext,
@@ -431,7 +432,7 @@ export const DashboardPage: React.FC = () => {
               </h4>
 
               <p className="text-xs text-slate-500 leading-relaxed max-w-sm font-normal">
-                Connect an Instagram Business or Creator account via official Meta OAuth to publish, schedule, moderate comments, and view real insights.
+                Connect an Instagram Business or Creator account to publish posts, schedule queues, moderate comments, and manage direct messages.
               </p>
 
               <div className="pt-2">
@@ -484,7 +485,7 @@ export const DashboardPage: React.FC = () => {
                           </span>
                         </div>
                         <div className="text-xs text-slate-500 mt-0.5">
-                          {formatMetric(acc.followersCount)} {typeof acc.followersCount === 'number' ? 'followers' : 'followers (API pending)'} · {acc.accountType || 'BUSINESS'}
+                          {formatMetric(acc.followersCount)} {typeof acc.followersCount === 'number' ? 'followers' : 'followers'} · {acc.accountType || 'BUSINESS'}
                         </div>
                       </div>
                     </div>
@@ -492,10 +493,16 @@ export const DashboardPage: React.FC = () => {
                     <div className="flex flex-wrap items-center gap-2 self-end sm:self-center">
                       {isExpired && (
                         <button
-                          onClick={() => setOAuthModalOpen(true)}
+                          onClick={() => {
+                            if (acc.authMode === 'MANUAL') {
+                              void reconnectAccount(acc.id);
+                            } else {
+                              setOAuthModalOpen(true);
+                            }
+                          }}
                           className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-xs font-bold text-white transition-colors cursor-pointer"
                         >
-                          Reauthorize
+                          {acc.authMode === 'MANUAL' ? 'Reconnect' : 'Reauthorize'}
                         </button>
                       )}
                       <button
@@ -665,7 +672,7 @@ export const DashboardPage: React.FC = () => {
                     No activity events yet
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
-                    Publishing, webhooks, and OAuth events will log here
+                    Publishing, comments, and workspace events will log here
                   </div>
                 </div>
               </div>
@@ -680,7 +687,7 @@ export const DashboardPage: React.FC = () => {
           <div>
             <h3 className="text-sm sm:text-base font-bold text-slate-900">Content Publishing &amp; Scheduled Queue</h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Create drafts, schedule background posts, and track live Meta Graph API confirmations
+              Create drafts, schedule background posts, and publish across your connected Instagram accounts
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -867,7 +874,7 @@ export const DashboardPage: React.FC = () => {
                   {editingPostId ? 'Edit Instagram Post' : 'Create & Schedule Instagram Post'}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Posts publish via official Meta Graph API and confirm with real Instagram media IDs.
+                  Save drafts, schedule future releases, or publish directly to your selected Instagram account.
                 </p>
               </div>
               <button
@@ -1050,14 +1057,14 @@ export const DashboardPage: React.FC = () => {
               </span>
               <span className="text-[#1D64EC]">CHOOSE YOUR SCHOOL</span>
               <span className="text-slate-400 font-normal">&rarr;</span>
-              <span className="text-slate-400 font-medium">2 CONNECT VIA META OAUTH</span>
+              <span className="text-slate-400 font-medium">2 CONNECT INSTAGRAM ACCOUNT</span>
             </div>
 
             <h3 className="text-xl font-bold text-slate-950 tracking-tight">
               Which school is this account for?
             </h3>
             <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-              Search for your school, then connect its Instagram Professional account via Meta OAuth.
+              Search for your school, then connect its Instagram Business or Creator account in your dashboard.
             </p>
 
             <div className="relative mt-4 mb-4">

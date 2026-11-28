@@ -3453,7 +3453,7 @@ export const AdminPortalPage: React.FC = () => {
                       </div>
 
                       <p className={`text-xs leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                        Powers student payment checkouts for the <strong>$6.00 USD</strong> feature fee across all campus portals. Without your Stripe keys, card transactions cannot process.
+                        Powers student payment checkouts for the <strong>$6.00 USD</strong> feature fee across all campus portals. Card checkout activates once live Stripe keys are configured on hosting.
                       </p>
 
                       {/* Credentials Summary Box */}
@@ -3467,17 +3467,17 @@ export const AdminPortalPage: React.FC = () => {
                         <div className="space-y-1.5 font-mono text-[11px]">
                           <div className="flex items-center justify-between">
                             <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Publishable:</span>
-                            <span className={stripe.keys?.publishableKey ? 'text-blue-500 font-semibold truncate max-w-[180px]' : 'text-amber-500 font-medium'}>
+                            <span className={stripe.keys?.publishableKey ? 'text-blue-500 font-semibold truncate max-w-[180px]' : 'text-slate-400 font-medium'}>
                               {stripe.keys?.publishableKey 
                                 ? `${stripe.keys.publishableKey.substring(0, 8)}••••••••` 
-                                : 'Not Configured (Required)'}
+                                : 'Pending Hosting Setup'}
                             </span>
                           </div>
 
                           <div className="flex items-center justify-between">
                             <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Secret Key:</span>
-                            <span className={stripe.keys?.secretKey ? 'text-slate-300 font-semibold' : 'text-amber-500 font-medium'}>
-                              {stripe.keys?.secretKey ? 'sk_••••••••••••' : 'Not Configured (Required)'}
+                            <span className={stripe.keys?.secretKey ? 'text-slate-300 font-semibold' : 'text-slate-400 font-medium'}>
+                              {stripe.keys?.secretKey ? 'sk_••••••••••••' : 'Pending Hosting Setup'}
                             </span>
                           </div>
 
@@ -3522,7 +3522,7 @@ export const AdminPortalPage: React.FC = () => {
                         }`}
                       >
                         {isTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-500" />}
-                        <span>{stripe.configured ? 'Test Connection Handshake' : 'Requires Keys to Test'}</span>
+                        <span>{stripe.configured ? 'Test Connection Handshake' : 'Add Keys to Test'}</span>
                       </button>
 
                       <div className="text-[10px] text-center text-slate-400">
@@ -3586,7 +3586,7 @@ export const AdminPortalPage: React.FC = () => {
                       </div>
 
                       <p className={`text-xs leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                        Delivers student submission confirmation receipts, review outcome notifications, and administrative alerts. Without credentials, outbound emails remain paused.
+                        Delivers student submission confirmation receipts, review outcome notifications, and administrative alerts. Outbound email delivery pauses gracefully until Resend or SMTP credentials are added on hosting.
                       </p>
 
                       {/* Credentials Summary Box */}
@@ -3609,8 +3609,8 @@ export const AdminPortalPage: React.FC = () => {
 
                           <div className="flex items-center justify-between">
                             <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Sender Address:</span>
-                            <span className={email.keys?.senderEmail ? 'text-emerald-500 font-semibold truncate max-w-[180px]' : 'text-amber-500 font-medium'}>
-                              {email.keys?.senderEmail || 'Not Configured (Required)'}
+                            <span className={email.keys?.senderEmail ? 'text-emerald-500 font-semibold truncate max-w-[180px]' : 'text-slate-400 font-medium'}>
+                              {email.keys?.senderEmail || 'Pending Hosting Setup'}
                             </span>
                           </div>
 
@@ -3618,8 +3618,8 @@ export const AdminPortalPage: React.FC = () => {
                             <>
                               <div className="flex items-center justify-between">
                                 <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Resend API Key:</span>
-                                <span className={(email.keys?.apiKey || email.keys?.resendApiKey) ? 'text-emerald-500 font-semibold' : 'text-amber-500 font-medium'}>
-                                  {(email.keys?.apiKey || email.keys?.resendApiKey) ? '••••••••••••' : 'Not Configured (Required)'}
+                                <span className={(email.keys?.apiKey || email.keys?.resendApiKey) ? 'text-emerald-500 font-semibold' : 'text-slate-400 font-medium'}>
+                                  {(email.keys?.apiKey || email.keys?.resendApiKey) ? '••••••••••••' : 'Pending Hosting Setup'}
                                 </span>
                               </div>
                               <div className="flex items-center justify-between">
@@ -3633,8 +3633,8 @@ export const AdminPortalPage: React.FC = () => {
                             <>
                               <div className="flex items-center justify-between">
                                 <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>SMTP Relay:</span>
-                                <span className={email.keys?.smtpHost ? 'text-slate-300 font-semibold' : 'text-amber-500 font-medium'}>
-                                  {email.keys?.smtpHost ? `${email.keys.smtpHost}:${email.keys.smtpPort || 587}` : 'Not Configured (Required)'}
+                                <span className={email.keys?.smtpHost ? 'text-slate-300 font-semibold' : 'text-slate-400 font-medium'}>
+                                  {email.keys?.smtpHost ? `${email.keys.smtpHost}:${email.keys.smtpPort || 587}` : 'Pending Hosting Setup'}
                                 </span>
                               </div>
 
@@ -3681,7 +3681,7 @@ export const AdminPortalPage: React.FC = () => {
                         }`}
                       >
                         {isTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-500" />}
-                        <span>{email.configured ? 'Test Connection Handshake' : 'Requires Keys to Test'}</span>
+                        <span>{email.configured ? 'Test Connection Handshake' : 'Add Keys to Test'}</span>
                       </button>
 
                       <div className="text-[10px] text-center text-slate-400">
@@ -3856,7 +3856,7 @@ export const AdminPortalPage: React.FC = () => {
                       </div>
 
                       <p className={`text-xs leading-relaxed ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                        Authorizes Instagram Business &amp; Creator accounts via Meta OAuth, publishes media containers, syncs insights, moderates comments, delivers Direct Messages, and verifies <code className="font-mono text-[11px]">X-Hub-Signature-256</code> webhooks.
+                        Optional Meta OAuth 2.0 &amp; Graph API integration for automated webhook sync. Instagram Business &amp; Creator accounts also connect and operate directly inside the dashboard without Meta App credentials.
                       </p>
 
                       <div className={`p-3.5 rounded-2xl border text-xs space-y-2 ${
@@ -3869,20 +3869,20 @@ export const AdminPortalPage: React.FC = () => {
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 font-mono text-[11px]">
                           <div className="flex items-center justify-between gap-2">
                             <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Meta App ID:</span>
-                            <span className={metaInt.keys?.appId ? 'text-blue-500 font-semibold' : 'text-amber-500 font-medium'}>
-                              {metaInt.keys?.appId || 'Not Configured (Required)'}
+                            <span className={metaInt.keys?.appId ? 'text-blue-500 font-semibold' : 'text-slate-400 font-medium'}>
+                              {metaInt.keys?.appId || 'Optional (Hosting OAuth)'}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-2">
                             <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Meta App Secret:</span>
-                            <span className={metaInt.keys?.appSecret ? 'text-emerald-500 font-semibold' : 'text-amber-500 font-medium'}>
-                              {metaInt.keys?.appSecret ? '••••••••••••' : 'Not Configured (Required)'}
+                            <span className={metaInt.keys?.appSecret ? 'text-emerald-500 font-semibold' : 'text-slate-400 font-medium'}>
+                              {metaInt.keys?.appSecret ? '••••••••••••' : 'Optional (Hosting OAuth)'}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-2">
                             <span className={isDarkMode ? 'text-slate-400' : 'text-slate-500'}>Webhook Token:</span>
-                            <span className={metaInt.keys?.webhookVerifyToken ? 'text-emerald-500 font-semibold' : 'text-amber-500 font-medium'}>
-                              {metaInt.keys?.webhookVerifyToken ? '••••••••••••' : 'Not Configured (Required)'}
+                            <span className={metaInt.keys?.webhookVerifyToken ? 'text-emerald-500 font-semibold' : 'text-slate-400 font-medium'}>
+                              {metaInt.keys?.webhookVerifyToken ? '••••••••••••' : 'Optional (Hosting OAuth)'}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-2">
@@ -3952,7 +3952,7 @@ export const AdminPortalPage: React.FC = () => {
                         }`}
                       >
                         {isTesting && <RefreshCw className="w-3.5 h-3.5 animate-spin text-pink-500" />}
-                        <span>{metaInt.configured ? 'Verify Meta App Handshake' : 'Requires Keys to Test'}</span>
+                        <span>{metaInt.configured ? 'Verify Meta App Handshake' : 'Add Keys to Test'}</span>
                       </button>
                     </div>
                   </div>
@@ -4020,47 +4020,61 @@ export const AdminPortalPage: React.FC = () => {
 
                   {/* Review Actions */}
                   <div className={`pt-3 border-t space-y-2.5 text-xs ${isDarkMode ? 'border-slate-800' : 'border-slate-100'}`}>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase">Payment ($6.00 Stripe)</span>
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        sub.paymentStatus === 'PAYMENT_CONFIRMED'
-                          ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
-                          : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
-                      }`}>
-                        {sub.paymentStatus === 'PAYMENT_CONFIRMED' ? '✓ Paid ($6.00 Stripe)' : '⚠ Payment Required'}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase">Moderation</span>
-                      <span className="font-bold text-emerald-600 dark:text-emerald-400">{sub.moderationStatus}</span>
-                    </div>
-
-                    {/* Require payment before admin approval */}
-                    {sub.paymentStatus !== 'PAYMENT_CONFIRMED' ? (
-                      <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 text-xs text-center font-medium">
-                        Student must complete $6.00 Stripe payment before submission can be approved or published to Instagram.
-                      </div>
-                    ) : (
-                      <>
-                        {sub.moderationStatus === 'PENDING' && (
-                          <div className="flex items-center gap-2 pt-1">
-                            <button
-                              onClick={() => handleAdminReview(sub.id, 'APPROVE')}
-                              className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer transition-colors text-center"
-                            >
-                              Approve
-                            </button>
-                            <button
-                              onClick={() => handleAdminReview(sub.id, 'REJECT', 'Image quality does not meet resolution standards.')}
-                              className="flex-1 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-500 dark:text-rose-400 font-bold border border-rose-600/30 cursor-pointer transition-colors text-center"
-                            >
-                              Reject
-                            </button>
+                    {(() => {
+                      const stripeConfigured = Boolean(integrationsList.find(i => i.id === 'payment_stripe')?.configured);
+                      const isPaymentSatisfied = sub.paymentStatus === 'PAYMENT_CONFIRMED' || !stripeConfigured;
+                      return (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-bold text-slate-400 uppercase">Payment ($6.00 Stripe)</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              sub.paymentStatus === 'PAYMENT_CONFIRMED'
+                                ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20'
+                                : !stripeConfigured
+                                  ? 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-500/20'
+                                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
+                            }`}>
+                              {sub.paymentStatus === 'PAYMENT_CONFIRMED'
+                                ? '✓ Paid ($6.00 Stripe)'
+                                : !stripeConfigured
+                                  ? 'Deferred (Hosting Launch)'
+                                  : '⚠ Payment Required'}
+                            </span>
                           </div>
-                        )}
-                      </>
-                    )}
+
+                          <div className="flex items-center justify-between">
+                            <span className="text-[10px] font-bold text-slate-400 uppercase">Moderation</span>
+                            <span className="font-bold text-emerald-600 dark:text-emerald-400">{sub.moderationStatus}</span>
+                          </div>
+
+                          {/* Require payment before admin approval only when Stripe keys are configured */}
+                          {!isPaymentSatisfied ? (
+                            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 text-xs text-center font-medium">
+                              Student must complete $6.00 Stripe payment before submission can be approved or published to Instagram.
+                            </div>
+                          ) : (
+                            <>
+                              {sub.moderationStatus === 'PENDING' && (
+                                <div className="flex items-center gap-2 pt-1">
+                                  <button
+                                    onClick={() => handleAdminReview(sub.id, 'APPROVE')}
+                                    className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer transition-colors text-center"
+                                  >
+                                    Approve
+                                  </button>
+                                  <button
+                                    onClick={() => handleAdminReview(sub.id, 'REJECT', 'Image quality does not meet resolution standards.')}
+                                    className="flex-1 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/30 text-rose-500 dark:text-rose-400 font-bold border border-rose-600/30 cursor-pointer transition-colors text-center"
+                                  >
+                                    Reject
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </>
+                      );
+                    })()}
 
                     {sub.moderationStatus === 'APPROVED' && sub.publishingStatus !== 'PUBLISHED' && (
                       <div className="space-y-2 pt-1">
@@ -5185,7 +5199,7 @@ export const AdminPortalPage: React.FC = () => {
                 </span>
               </div>
               <p className={`text-[11px] ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>
-                Leave the URL field blank only if {publishModalSub.universityInstagramHandle} has an active Meta OAuth connection; otherwise paste the confirmed live Instagram post URL after publishing.
+                Leave the URL field blank if {publishModalSub.universityInstagramHandle} is connected in your dashboard workspace or via Meta OAuth; otherwise paste the live Instagram post URL.
               </p>
             </div>
 
@@ -5230,13 +5244,13 @@ export const AdminPortalPage: React.FC = () => {
               {/* Optional Custom Post URL */}
               <div>
                 <label className={`block text-xs font-semibold mb-1 ${isDarkMode ? 'text-slate-300' : 'text-slate-700'}`}>
-                  Confirmed Instagram Post URL (required unless published via Meta OAuth)
+                  Instagram Post URL (optional when connected in workspace)
                 </label>
                 <input
                   type="url"
                   value={customPublishUrl}
                   onChange={(e) => setCustomPublishUrl(e.target.value)}
-                  placeholder={`https://www.instagram.com/p/... (blank publishes via connected Meta OAuth account)`}
+                  placeholder={`https://www.instagram.com/p/... (blank publishes via connected account)`}
                   className={`w-full rounded-xl px-3.5 py-2 text-xs font-mono focus:outline-none focus:border-blue-500 border ${
                     isDarkMode ? 'bg-[#0A0E1A] border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900 placeholder-slate-400'
                   }`}

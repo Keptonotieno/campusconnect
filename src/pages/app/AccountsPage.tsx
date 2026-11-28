@@ -22,7 +22,7 @@ function formatDateTime(iso?: string): string {
 }
 
 export const AccountsPage: React.FC = () => {
-  const { accounts, disconnectAccount, refreshAccount, setOAuthModalOpen, navigateTo } = useApp();
+  const { accounts, disconnectAccount, reconnectAccount, refreshAccount, setOAuthModalOpen, navigateTo } = useApp();
   const [disconnectCandidate, setDisconnectCandidate] = useState<InstagramAccount | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
 
@@ -51,7 +51,7 @@ export const AccountsPage: React.FC = () => {
         <div>
           <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">Connected Instagram Accounts</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Manage your connected Instagram Professional &amp; Creator accounts, Meta OAuth token health, and granted scopes
+            Manage your connected Instagram Business &amp; Creator accounts, workspace capabilities, and account status
           </p>
         </div>
 
@@ -76,7 +76,7 @@ export const AccountsPage: React.FC = () => {
               No Instagram Accounts Linked
             </h3>
             <p className="text-xs text-slate-500 leading-relaxed">
-              Connect your Instagram Business or Creator account via Meta OAuth to activate publishing, comment moderation, DM inbox, and analytics.
+              Connect your Instagram Business or Creator account to manage publishing, scheduled queues, comment moderation, direct messages, and insights.
             </p>
           </div>
 
@@ -94,9 +94,10 @@ export const AccountsPage: React.FC = () => {
         /* Accounts List */
         <div className="space-y-4">
           {displayAccounts.map((acct) => {
+            const isManual = acct.authMode === 'MANUAL';
             const isExpired = acct.status === 'EXPIRED';
             const isDisconnected = acct.status === 'DISCONNECTED';
-            const needsOAuth = isExpired || isDisconnected || !acct.igUserId || acct.authMode !== 'META_OAUTH';
+            const needsOAuth = !isManual && (isExpired || isDisconnected || !acct.igUserId || acct.authMode !== 'META_OAUTH');
 
             return (
               <div
@@ -157,7 +158,7 @@ export const AccountsPage: React.FC = () => {
                       <p className="text-xs text-slate-500 mt-0.5">
                         {acct.displayName || acct.username} ·{' '}
                         <span className="tabular-nums text-slate-800 font-bold">{formatMetric(acct.followersCount)}</span>{' '}
-                        {typeof acct.followersCount === 'number' ? 'followers' : 'followers (API pending)'} ·{' '}
+                        {typeof acct.followersCount === 'number' ? 'followers' : isManual ? 'followers (not set)' : 'followers (API pending)'} ·{' '}
                         <span className="tabular-nums text-slate-800 font-bold">{formatMetric(acct.mediaCount)}</span>{' '}
                         posts
                       </p>
@@ -166,6 +167,16 @@ export const AccountsPage: React.FC = () => {
 
                   {/* Status and Action Buttons */}
                   <div className="flex flex-wrap items-center gap-2">
+                    {isManual && isDisconnected && (
+                      <button
+                        onClick={() => void reconnectAccount(acct.id)}
+                        className="px-3 py-1.5 rounded-xl bg-[#1D64EC] hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Reconnect</span>
+                      </button>
+                    )}
+
                     {needsOAuth && (
                       <button
                         onClick={() => setOAuthModalOpen(true)}
@@ -222,15 +233,19 @@ export const AccountsPage: React.FC = () => {
                       Connection &amp; Token Health
                     </div>
                     <div className="flex items-center justify-between text-slate-600">
-                      <span>Auth Mode:</span>
+                      <span>Connection Mode:</span>
                       <span className="text-slate-900 font-mono font-bold">
-                        {acct.authMode === 'META_OAUTH' ? 'Meta Graph OAuth 2.0' : 'Not Authenticated via Meta'}
+                        {acct.authMode === 'META_OAUTH'
+                          ? 'Meta Graph OAuth 2.0'
+                          : acct.authMode === 'MANUAL'
+                            ? 'Manual Workspace Account'
+                            : 'Not Authenticated'}
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-slate-600">
                       <span>IG User ID:</span>
                       <span className="text-slate-900 font-mono font-semibold">
-                        {acct.igUserId || 'Awaiting OAuth'}
+                        {acct.igUserId || (isManual ? 'Dashboard Profile' : 'Awaiting OAuth')}
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-slate-600">
@@ -242,14 +257,18 @@ export const AccountsPage: React.FC = () => {
                     <div className="flex items-center justify-between text-slate-600">
                       <span>Token Expires:</span>
                       <span className="text-slate-900 font-bold tabular-nums">
-                        {acct.tokenExpiresAt ? formatDateTime(acct.tokenExpiresAt) : 'Not Authorized'}
+                        {acct.tokenExpiresAt
+                          ? formatDateTime(acct.tokenExpiresAt)
+                          : isManual
+                            ? 'Not Required (Manual)'
+                            : 'Not Authorized'}
                       </span>
                     </div>
                   </div>
 
                   <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2.5">
                     <div className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
-                      Granted Meta Permissions
+                      {isManual ? 'Enabled Workspace Capabilities' : 'Granted Meta Permissions'}
                     </div>
                     {acct.permissions && acct.permissions.length > 0 ? (
                       <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -263,8 +282,8 @@ export const AccountsPage: React.FC = () => {
                         ))}
                       </div>
                     ) : (
-                      <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200/80 rounded-xl p-3">
-                        No Meta scopes granted yet. Connect or reauthorize this account with Meta OAuth to retrieve approved permissions.
+                      <div className="text-xs text-slate-600 bg-white border border-slate-200/80 rounded-xl p-3">
+                        Workspace publishing, scheduling, comments moderation, and direct message inbox active.
                       </div>
                     )}
                   </div>
@@ -288,7 +307,7 @@ export const AccountsPage: React.FC = () => {
                 Disconnect @{disconnectCandidate.username}?
               </h3>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                Disconnecting revokes the stored Meta access token and pauses automated publishing for this account.
+                Disconnecting marks this account inactive in your workspace and pauses automated publishing.
               </p>
             </div>
 

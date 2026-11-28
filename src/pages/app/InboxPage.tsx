@@ -26,6 +26,7 @@ export const InboxPage: React.FC = () => {
     selectedAccountId,
     conversations,
     syncConversations,
+    createManualConversation,
     selectedConversationId,
     setSelectedConversationId,
     sendMessage,
@@ -42,6 +43,10 @@ export const InboxPage: React.FC = () => {
   const [showAttachmentInput, setShowAttachmentInput] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [sending, setSending] = useState(false);
+  const [showNewThread, setShowNewThread] = useState(false);
+  const [newRecipientHandle, setNewRecipientHandle] = useState('');
+  const [newInitialMessage, setNewInitialMessage] = useState('');
+  const [creatingThread, setCreatingThread] = useState(false);
 
   const accountScoped = conversations.filter((c) => {
     if (selectedAccountId !== 'all' && selectedAccount && c.accountId !== selectedAccount.id) {
@@ -74,8 +79,12 @@ export const InboxPage: React.FC = () => {
     filteredConversations[0] ||
     null;
 
+  const activeConvAccount = activeConv ? accounts.find(a => a.id === activeConv.accountId) : null;
+  const isManualConv = activeConvAccount?.authMode === 'MANUAL';
+  const targetAccountForCreate = selectedAccount || accounts.find(a => a.status === 'CONNECTED') || accounts[0] || null;
+
   const isWindowExpired = (() => {
-    if (!activeConv?.lastCustomerMessageAt) return false;
+    if (isManualConv || !activeConv?.lastCustomerMessageAt) return false;
     const ms = Date.now() - new Date(activeConv.lastCustomerMessageAt).getTime();
     return Number.isFinite(ms) && ms > 24 * 3600 * 1000;
   })();
@@ -86,6 +95,26 @@ export const InboxPage: React.FC = () => {
       await syncConversations(selectedAccountId !== 'all' ? selectedAccount?.id : undefined);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleCreateThread = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!targetAccountForCreate || !newRecipientHandle.trim()) return;
+    setCreatingThread(true);
+    try {
+      await createManualConversation({
+        accountId: targetAccountForCreate.id,
+        customerUsername: newRecipientHandle.trim().replace(/^@/, ''),
+        initialMessage: newInitialMessage.trim() || undefined
+      });
+      setNewRecipientHandle('');
+      setNewInitialMessage('');
+      setShowNewThread(false);
+    } catch (err: any) {
+      addToast('Error', err?.message || 'Could not start thread.', 'error');
+    } finally {
+      setCreatingThread(false);
     }
   };
 
@@ -125,7 +154,15 @@ export const InboxPage: React.FC = () => {
               <MessageSquare className="w-4 h-4 text-[#1D64EC]" />
               <span>Direct Messages</span>
             </h2>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowNewThread(v => !v)}
+                disabled={accounts.length === 0}
+                className="px-2.5 py-1 rounded-lg bg-[#1D64EC] hover:bg-blue-700 disabled:opacity-50 text-[11px] font-bold text-white cursor-pointer"
+              >
+                + Thread
+              </button>
               <button
                 type="button"
                 onClick={handleSync}
@@ -136,10 +173,39 @@ export const InboxPage: React.FC = () => {
                 <span>{syncing ? 'Syncing' : 'Sync'}</span>
               </button>
               <span className="text-[11px] text-slate-400 font-mono">
-                {accountScoped.length} threads
+                {accountScoped.length}
               </span>
             </div>
           </div>
+
+          {showNewThread && targetAccountForCreate && (
+            <form onSubmit={handleCreateThread} className="p-2.5 rounded-xl bg-slate-50 border border-blue-200 space-y-2">
+              <input
+                type="text"
+                required
+                value={newRecipientHandle}
+                onChange={(e) => setNewRecipientHandle(e.target.value)}
+                placeholder="Recipient @username"
+                className="w-full bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={newInitialMessage}
+                  onChange={(e) => setNewInitialMessage(e.target.value)}
+                  placeholder="Initial message (optional)"
+                  className="flex-1 bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingThread || !newRecipientHandle.trim()}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#1D64EC] text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {creatingThread ? '...' : 'Start'}
+                </button>
+              </div>
+            </form>
+          )}
 
           {/* Search */}
           <div className="relative">
@@ -275,9 +341,11 @@ export const InboxPage: React.FC = () => {
                   <div className={`text-[10px] font-medium flex items-center gap-1 ${isWindowExpired ? 'text-amber-600' : 'text-emerald-600'}`}>
                     <span className={`w-1.5 h-1.5 rounded-full ${isWindowExpired ? 'bg-amber-500' : 'bg-emerald-500'}`} />
                     <span>
-                      {isWindowExpired
-                        ? 'Meta 24h response window expired — awaiting customer reply'
-                        : 'Instagram Direct • Within 24h response window'}
+                      {isManualConv
+                        ? 'Manual Workspace Thread • Direct Inbox Active'
+                        : isWindowExpired
+                          ? 'Meta 24h response window expired — awaiting customer reply'
+                          : 'Instagram Direct • Within 24h response window'}
                     </span>
                   </div>
                 </div>
@@ -446,9 +514,11 @@ export const InboxPage: React.FC = () => {
                 value={draftMessage}
                 onChange={(e) => setDraftMessage(e.target.value)}
                 placeholder={
-                  isWindowExpired
-                    ? '24h window expired — Meta restricts replies until customer messages again'
-                    : 'Reply to customer on Instagram Direct...'
+                  isManualConv
+                    ? 'Send message in Instagram Direct workspace...'
+                    : isWindowExpired
+                      ? '24h window expired — Meta restricts replies until customer messages again'
+                      : 'Reply to customer on Instagram Direct...'
                 }
                 className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white transition-all"
               />
@@ -507,9 +577,9 @@ export const InboxPage: React.FC = () => {
                 </span>
               </div>
               <div className="flex items-center justify-between text-slate-600 gap-2">
-                <span>24h Policy Window:</span>
+                <span>{isManualConv ? 'Workspace Mode:' : '24h Policy Window:'}</span>
                 <span className={`font-bold ${isWindowExpired ? 'text-amber-600' : 'text-emerald-600'}`}>
-                  {isWindowExpired ? 'Expired' : 'Open'}
+                  {isManualConv ? 'Manual Active' : isWindowExpired ? 'Expired' : 'Open'}
                 </span>
               </div>
             </div>

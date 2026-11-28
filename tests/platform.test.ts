@@ -764,4 +764,157 @@ test('CampusConnect End-to-End Platform Audit Suite', async t => {
     assert.equal(afterDel.status, 401);
     assert.equal(sqliteStorage.getAllInstagramAccounts().length, 0);
   });
+
+  await t.test('9. Manual Instagram Business & Creator Accounts & Deferred Integrations (No Meta/Stripe/Email Keys)', async () => {
+    delete process.env.META_APP_ID;
+    delete process.env.META_APP_SECRET;
+    delete process.env.META_WEBHOOK_VERIFY_TOKEN;
+    delete process.env.STRIPE_SECRET_KEY;
+    delete process.env.STRIPE_PUBLISHABLE_KEY;
+    delete process.env.RESEND_API_KEY;
+
+    const oauthCfg = await userB.request('GET', '/api/instagram/oauth/config');
+    assert.equal(oauthCfg.status, 200);
+    assert.equal(oauthCfg.json?.configured, false);
+
+    const payCfg = await userB.request('GET', '/api/payment-config');
+    assert.equal(payCfg.status, 200);
+    assert.equal(payCfg.json?.stripeConfigured, false);
+
+    // Connect manual BUSINESS account without Meta OAuth
+    const bizRes = await userB.request('POST', '/api/instagram/accounts', {
+      username: 'campus_manual_biz',
+      displayName: 'Campus Manual Business',
+      accountType: 'BUSINESS',
+      followersCount: 1500
+    });
+    assert.equal(bizRes.status, 200);
+    assert.equal(bizRes.json?.account?.authMode, 'MANUAL');
+    assert.equal(bizRes.json?.account?.accountType, 'BUSINESS');
+    assert.equal(bizRes.json?.account?.status, 'CONNECTED');
+    const bizId = bizRes.json.account.id as string;
+
+    // Connect manual CREATOR account too
+    const creatorRes = await userB.request('POST', '/api/instagram/accounts', {
+      username: '@campus_manual_creator',
+      displayName: 'Campus Creator',
+      accountType: 'CREATOR'
+    });
+    assert.equal(creatorRes.status, 200);
+    assert.equal(creatorRes.json?.account?.authMode, 'MANUAL');
+    assert.equal(creatorRes.json?.account?.accountType, 'CREATOR');
+    assert.equal(creatorRes.json?.account?.followersCount, null);
+
+    // Refresh / Health check succeeds cleanly for manual accounts
+    const refreshRes = await userB.request('POST', `/api/instagram/accounts/${bizId}/refresh`, {});
+    assert.equal(refreshRes.status, 200);
+    assert.equal(refreshRes.json?.success, true);
+
+    // Upload media & publish post on manual account
+    const upRes = await userB.request('POST', '/api/instagram/posts/upload', { dataUrl: VALID_PNG_DATA_URL });
+    assert.equal(upRes.status, 201);
+    const mediaUrl = upRes.json.url as string;
+
+    const pubRes = await userB.request('POST', '/api/instagram/posts', {
+      accountId: bizId,
+      mediaType: 'IMAGE',
+      mediaUrls: [mediaUrl],
+      caption: 'Manual workspace post launch',
+      hashtags: '#campusconnect',
+      status: 'PUBLISHED',
+      publishNow: true
+    });
+    assert.equal(pubRes.status, 201);
+    assert.equal(pubRes.json?.post?.status, 'PUBLISHED');
+
+    // Schedule post & run scheduler tick
+    const schedRes = await userB.request('POST', '/api/instagram/posts', {
+      accountId: bizId,
+      mediaType: 'IMAGE',
+      mediaUrls: [mediaUrl],
+      caption: 'Manual scheduled post',
+      status: 'SCHEDULED',
+      scheduledFor: new Date(Date.now() + 60_000).toISOString()
+    });
+    assert.equal(schedRes.status, 201);
+    const schedId = schedRes.json.post.id as string;
+
+    sqliteStorage.upsertInstagramPost({
+      ...schedRes.json.post,
+      scheduledFor: new Date(Date.now() - 5000).toISOString()
+    });
+    await processScheduledPostsTick(appBaseUrl);
+    const updatedSched = sqliteStorage.getInstagramPostById(schedId);
+    assert.equal(updatedSched?.status, 'PUBLISHED');
+
+    // Comments manual creation, sync, reply, hide, delete
+    const cmtCreate = await userB.request('POST', '/api/instagram/comments', {
+      accountId: bizId,
+      fromUsername: 'curious_student',
+      text: 'When do applications close?'
+    });
+    assert.equal(cmtCreate.status, 201);
+    const cmtId = cmtCreate.json.comment.id as string;
+
+    const cmtSync = await userB.request('POST', '/api/instagram/comments/sync', { accountId: bizId });
+    assert.equal(cmtSync.status, 200);
+    assert.ok(cmtSync.json.count >= 1);
+
+    const cmtReply = await userB.request('POST', `/api/instagram/comments/${cmtId}/reply`, {
+      text: 'Applications are open until May 15!'
+    });
+    assert.equal(cmtReply.status, 200);
+    assert.equal(cmtReply.json.comment.status, 'REPLIED');
+
+    const cmtHide = await userB.request('POST', `/api/instagram/comments/${cmtId}/hide`, { hide: true });
+    assert.equal(cmtHide.status, 200);
+    assert.equal(cmtHide.json.comment.status, 'HIDDEN');
+
+    const cmtDel = await userB.request('DELETE', `/api/instagram/comments/${cmtId}`);
+    assert.equal(cmtDel.status, 200);
+
+    // Direct Messages manual creation, send, sync
+    const convCreate = await userB.request('POST', '/api/instagram/conversations', {
+      accountId: bizId,
+      customerUsername: 'incoming_fresher',
+      initialMessage: 'Hello! Quick question about orientation.'
+    });
+    assert.equal(convCreate.status, 201);
+    const convId = convCreate.json.conversation.id as string;
+
+    const dmSend = await userB.request('POST', `/api/instagram/conversations/${convId}/messages`, {
+      text: 'Welcome! Orientation starts Aug 25.'
+    });
+    assert.equal(dmSend.status, 201);
+    assert.equal(dmSend.json.message.status, 'SENT');
+
+    const convSync = await userB.request('POST', '/api/instagram/conversations/sync', { accountId: bizId });
+    assert.equal(convSync.status, 200);
+    assert.ok(convSync.json.count >= 1);
+
+    // Insights sync & fetch
+    const insSync = await userB.request('POST', '/api/instagram/insights/sync', { accountId: bizId });
+    assert.equal(insSync.status, 200);
+    const insGet = await userB.request('GET', `/api/instagram/insights?accountId=${bizId}&range=28d`);
+    assert.equal(insGet.status, 200);
+    assert.equal(insGet.json.summary.followersCount, 1500);
+
+    // Disconnect & Reconnect manual account
+    const discRes = await userB.request('POST', `/api/instagram/accounts/${bizId}/disconnect`, {});
+    assert.equal(discRes.status, 200);
+    assert.equal(discRes.json.account.status, 'DISCONNECTED');
+
+    const reconnRes = await userB.request('POST', `/api/instagram/accounts/${bizId}/reconnect`, {});
+    assert.equal(reconnRes.status, 200);
+    assert.equal(reconnRes.json.account.status, 'CONNECTED');
+
+    // Deferred outbound email (no RESEND_API_KEY / SMTP configured) returns 200 deferred: true
+    const verifRes = await userB.request('POST', '/api/auth/send-verification', {
+      email: 'bob@campus.edu',
+      studentName: 'Bob Competitor'
+    });
+    assert.equal(verifRes.status, 200);
+    assert.equal(verifRes.json?.success, true);
+    assert.equal(verifRes.json?.deferred, true);
+  });
 });

@@ -135,10 +135,32 @@ interface AppContextType {
   setOAuthModalOpen: (open: boolean) => void;
   disconnectAccount: (id: string) => Promise<void>;
   connectAccount: (data: Partial<InstagramAccount>) => void;
+  connectManualAccount: (payload: {
+    username: string;
+    displayName?: string;
+    accountType: 'BUSINESS' | 'CREATOR';
+    profilePictureUrl?: string;
+    universityId?: string;
+    universityName?: string;
+    followersCount?: number | null;
+  }) => Promise<InstagramAccount>;
+  reconnectAccount: (id: string) => Promise<void>;
   refreshAccount: (id: string) => Promise<void>;
+  createManualComment: (payload: {
+    accountId: string;
+    fromUsername: string;
+    text: string;
+    postId?: string;
+  }) => Promise<Comment>;
   replyToComment: (id: string, text: string) => Promise<void>;
   hideComment: (id: string) => Promise<void>;
   deleteComment: (id: string) => Promise<void>;
+  createManualConversation: (payload: {
+    accountId: string;
+    customerUsername: string;
+    customerDisplayName?: string;
+    initialMessage?: string;
+  }) => Promise<Conversation>;
   sendMessage: (convId: string, text: string, attachment?: { url: string; type?: 'image' | 'video' | 'file' }) => Promise<void>;
   preferences: UserPreferences | null;
   savePreferences: (prefs: Partial<UserPreferences>) => Promise<void>;
@@ -1156,7 +1178,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const sub = submissions.find((s) => s.id === submissionId);
     if (!sub) return;
 
-    if (sub.paymentStatus !== 'PAYMENT_CONFIRMED') {
+    if (!options?.silent && sub.paymentStatus !== 'PAYMENT_CONFIRMED') {
       addToast('Payment Required', 'Cannot approve a submission that has not completed verified payment.', 'error');
       return;
     }
@@ -1429,14 +1451,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!res.ok) {
       throw new Error(data.message || 'Failed to save or publish post.');
     }
+    const targetAcct = accounts.find(a => a.id === payload.accountId);
+    const isManual = targetAcct?.authMode === 'MANUAL';
     addToast(
       data.post.status === 'PUBLISHED'
-        ? 'Published to Instagram'
+        ? (isManual ? 'Post Published' : 'Published to Instagram')
         : data.post.status === 'SCHEDULED'
           ? 'Post Scheduled'
           : 'Draft Saved',
       data.post.status === 'PUBLISHED'
-        ? `Confirmed on @${data.post.accountUsername} (ID: ${data.post.igMediaId || 'recorded'}).`
+        ? (isManual
+          ? `Published in @${data.post.accountUsername} dashboard workspace.`
+          : `Confirmed on @${data.post.accountUsername} (ID: ${data.post.igMediaId || 'recorded'}).`)
         : data.post.status === 'SCHEDULED'
           ? `Scheduled for ${new Date(data.post.scheduledFor).toLocaleString()}.`
           : 'Post draft saved securely to database.',
@@ -1483,16 +1509,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setPosts(prev => prev.map(p => (p.id === id ? data.post : p)));
     }
     if (!res.ok) {
-      addToast('Publishing Failed', data.message || 'Instagram did not confirm publishing.', 'error');
+      addToast('Publishing Failed', data.message || 'Could not publish post.', 'error');
       throw new Error(data.message || 'Publishing failed.');
     }
-    addToast('Published to Instagram', `Confirmed on @${data.post.accountUsername}.`, 'success');
+    const targetAcct = accounts.find(a => a.id === data.post?.accountId);
+    addToast(
+      targetAcct?.authMode === 'MANUAL' ? 'Post Published' : 'Published to Instagram',
+      targetAcct?.authMode === 'MANUAL'
+        ? `Published in @${data.post.accountUsername} workspace.`
+        : `Confirmed on @${data.post.accountUsername}.`,
+      'success'
+    );
     void refreshAccounts();
     return data.post;
   };
 
   const connectAccount = (_data: Partial<InstagramAccount>) => {
     setOAuthModalOpen(true);
+  };
+
+  const connectManualAccount = async (payload: {
+    username: string;
+    displayName?: string;
+    accountType: 'BUSINESS' | 'CREATOR';
+    profilePictureUrl?: string;
+    universityId?: string;
+    universityName?: string;
+    followersCount?: number | null;
+  }): Promise<InstagramAccount> => {
+    const res = await fetch('/api/instagram/accounts', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.account) {
+      throw new Error(data.message || 'Could not connect Instagram account.');
+    }
+    const connected = data.account as InstagramAccount;
+    setAccounts(prev => [connected, ...prev.filter(a => a.id !== connected.id)]);
+    setSelectedAccountId(connected.id);
+    addToast(
+      'Instagram Account Connected',
+      `@${connected.username} (${connected.accountType}) added to your workspace.`,
+      'success'
+    );
+    return connected;
+  };
+
+  const reconnectAccount = async (id: string) => {
+    const res = await fetch(`/api/instagram/accounts/${encodeURIComponent(id)}/reconnect`, {
+      method: 'POST',
+      credentials: 'include'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.account) {
+      addToast('Reconnect Failed', data.message || 'Unable to reconnect account.', 'error');
+      return;
+    }
+    setAccounts(prev => prev.map(a => (a.id === id ? data.account : a)));
+    addToast('Account Reconnected', `@${data.account.username} is active in your workspace.`, 'success');
   };
 
   const refreshAccount = async (id: string) => {
@@ -1505,10 +1582,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setAccounts(prev => prev.map(a => (a.id === id ? data.account : a)));
     }
     if (!res.ok) {
-      addToast('Token / Sync Issue', data.message || 'Could not verify Meta OAuth token.', 'error');
+      addToast('Sync Issue', data.message || 'Could not verify account connection.', 'error');
       return;
     }
-    addToast('Instagram Synced', `@${data.account.username} health & token verified.`, 'success');
+    const isManual = data.account?.authMode === 'MANUAL';
+    addToast(
+      'Account Synced',
+      isManual
+        ? `@${data.account.username} workspace connection verified.`
+        : `@${data.account.username} health & token verified.`,
+      'success'
+    );
   };
 
   const disconnectAccount = async (id: string) => {
@@ -1522,7 +1606,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     setAccounts(prev => prev.map(a => (a.id === id ? data.account : a)));
-    addToast('Account Disconnected', 'Access token revoked and account disconnected.', 'info');
+    addToast('Account Disconnected', `@${data.account?.username || 'Account'} disconnected from workspace.`, 'info');
+  };
+
+  const createManualComment = async (payload: {
+    accountId: string;
+    fromUsername: string;
+    text: string;
+    postId?: string;
+  }): Promise<Comment> => {
+    const res = await fetch('/api/instagram/comments', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.comment) {
+      throw new Error(data.message || 'Could not add comment.');
+    }
+    setComments(prev => [data.comment, ...prev]);
+    addToast('Comment Logged', `Comment from @${data.comment.fromUsername} added to moderation queue.`, 'success');
+    return data.comment;
   };
 
   const syncComments = async (accountId?: string) => {
@@ -1539,11 +1644,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      addToast('Sync Failed', data.message || 'Could not fetch comments from Meta Graph API.', 'error');
+      addToast('Sync Failed', data.message || 'Could not sync comments.', 'error');
       return;
     }
     await refreshWorkspaceData();
-    addToast('Comments Synced', `Synchronized ${data.count ?? 0} comment(s) from Instagram.`, 'success');
+    const targetAcct = accounts.find(a => a.id === targetId);
+    addToast(
+      'Comments Synced',
+      targetAcct?.authMode === 'MANUAL'
+        ? `Loaded ${data.count ?? 0} comment(s) in workspace.`
+        : `Synchronized ${data.count ?? 0} comment(s) from Instagram.`,
+      'success'
+    );
+  };
+
+  const createManualConversation = async (payload: {
+    accountId: string;
+    customerUsername: string;
+    customerDisplayName?: string;
+    initialMessage?: string;
+  }): Promise<Conversation> => {
+    const res = await fetch('/api/instagram/conversations', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.conversation) {
+      throw new Error(data.message || 'Could not create conversation thread.');
+    }
+    const conv = data.conversation as Conversation;
+    setConversations(prev => [conv, ...prev.filter(c => c.id !== conv.id)]);
+    setSelectedConversationId(conv.id);
+    addToast('Thread Created', `Conversation with @${conv.customerUsername} ready.`, 'success');
+    return conv;
   };
 
   const syncConversations = async (accountId?: string) => {
@@ -1560,11 +1695,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      addToast('Sync Failed', data.message || 'Could not fetch conversations from Meta Graph API.', 'error');
+      addToast('Sync Failed', data.message || 'Could not sync conversations.', 'error');
       return;
     }
     await refreshWorkspaceData();
-    addToast('Inbox Synced', `Synchronized ${data.count ?? 0} conversation(s) from Instagram.`, 'success');
+    const targetAcct = accounts.find(a => a.id === targetId);
+    addToast(
+      'Inbox Synced',
+      targetAcct?.authMode === 'MANUAL'
+        ? `Loaded ${data.count ?? 0} conversation(s) in workspace.`
+        : `Synchronized ${data.count ?? 0} conversation(s) from Instagram.`,
+      'success'
+    );
   };
 
   const markConversationRead = async (id: string) => {
@@ -1612,13 +1754,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      addToast('Reply Failed', data.message || 'Meta Graph API rejected the comment reply.', 'error');
+      addToast('Reply Failed', data.message || 'Could not post comment reply.', 'error');
       throw new Error(data.message || 'Reply failed');
     }
     if (data.comment) {
       setComments(prev => prev.map(c => (c.id === id ? data.comment : c)));
     }
-    addToast('Reply Published', 'Your comment reply is live on Instagram.', 'success');
+    const targetAcct = accounts.find(a => a.id === data.comment?.accountId);
+    addToast(
+      'Reply Published',
+      targetAcct?.authMode === 'MANUAL'
+        ? 'Your reply was saved to this comment thread.'
+        : 'Your comment reply is live on Instagram.',
+      'success'
+    );
   };
 
   const hideComment = async (id: string) => {
@@ -1632,13 +1781,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      addToast('Action Failed', data.message || 'Could not update comment visibility on Instagram.', 'error');
+      addToast('Action Failed', data.message || 'Could not update comment visibility.', 'error');
       return;
     }
     if (data.comment) {
       setComments(prev => prev.map(c => (c.id === id ? data.comment : c)));
     }
-    addToast(hide ? 'Comment Hidden' : 'Comment Restored', 'Comment visibility updated on Instagram.', 'info');
+    addToast(hide ? 'Comment Hidden' : 'Comment Restored', 'Comment visibility updated.', 'info');
   };
 
   const deleteComment = async (id: string) => {
@@ -1648,11 +1797,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      addToast('Delete Failed', data.message || 'Could not delete comment on Instagram.', 'error');
+      addToast('Delete Failed', data.message || 'Could not delete comment.', 'error');
       return;
     }
     setComments(prev => prev.filter(c => c.id !== id));
-    addToast('Comment Deleted', 'Comment removed from Instagram and moderation queue.', 'info');
+    addToast('Comment Deleted', 'Comment removed from moderation queue.', 'info');
   };
 
   const sendMessage = async (
@@ -1674,7 +1823,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       await refreshWorkspaceData();
-      addToast('Delivery Failed', data.message || 'Could not send Direct Message via Meta.', 'error');
+      addToast('Delivery Failed', data.message || 'Could not send Direct Message.', 'error');
       throw new Error(data.message || 'Failed to send message.');
     }
     await refreshWorkspaceData();
@@ -1830,10 +1979,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setOAuthModalOpen,
     disconnectAccount,
     connectAccount,
+    connectManualAccount,
+    reconnectAccount,
     refreshAccount,
+    createManualComment,
     replyToComment,
     hideComment,
     deleteComment,
+    createManualConversation,
     sendMessage,
     preferences,
     savePreferences,

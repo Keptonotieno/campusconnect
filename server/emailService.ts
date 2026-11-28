@@ -1283,9 +1283,9 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     }
   } else {
     const missingReason = centralConfig.provider === 'SMTP'
-      ? `SMTP provider selected but credentials are incomplete (${!centralConfig.smtpHost ? 'missing host' : !centralConfig.smtpUser ? 'missing user' : 'missing password'}).`
-      : 'No active Resend API key or fallback SMTP credentials found on the server. Add your RESEND_API_KEY in Secrets or configure credentials in Central Email Infrastructure.';
-    console.error(`[EmailEngine] Cannot dispatch email to ${params.recipient}: ${missingReason}`);
+      ? `SMTP provider selected; delivery pauses until complete SMTP credentials are configured on hosting.`
+      : 'Transactional email delivery is paused until Resend or SMTP credentials are configured on hosting.';
+    console.warn(`[EmailEngine] Email delivery deferred for ${params.recipient}: ${missingReason}`);
     deliveryStatus = 'FAILED';
     deliveryError = missingReason;
     metadataPayload.unconfiguredProvider = true;

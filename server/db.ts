@@ -841,14 +841,16 @@ class Database {
     actorRole: 'Admin' | 'Student' = 'Admin',
     actorUid = 'admin'
   ): InstagramAccount {
-    if (actorRole !== 'Admin') {
-      throw new Error('Connecting an Instagram Business account requires completing official Meta OAuth authorization.');
-    }
     const cleanHandle = (data.username || '').trim().replace(/^@/, '');
     if (!cleanHandle || !/^[a-zA-Z0-9._]{2,40}$/.test(cleanHandle)) {
       throw new Error('Valid Instagram username handle is required (2-40 characters, letters/numbers/._).');
     }
-    const existing = sqliteStorage.getAllInstagramAccounts().find(
+
+    const targetOwnerUid = (actorRole === 'Admin' && data.ownerUid) ? data.ownerUid : actorUid;
+    const scopedAccounts = actorRole === 'Admin' && !data.ownerUid
+      ? sqliteStorage.getAllInstagramAccounts()
+      : sqliteStorage.getAllInstagramAccounts(targetOwnerUid);
+    const existing = scopedAccounts.find(
       a => a.username.toLowerCase() === cleanHandle.toLowerCase()
     );
 
@@ -865,27 +867,47 @@ class Database {
       .map(s => s.charAt(0).toUpperCase() + s.slice(1))
       .join(' ') || cleanHandle).slice(0, 80);
 
-    const resolvedOwnerUid = existing?.ownerUid || data.ownerUid || actorUid;
+    const resolvedOwnerUid = existing?.ownerUid || targetOwnerUid;
+    const accountType: 'BUSINESS' | 'CREATOR' =
+      data.accountType === 'CREATOR' ? 'CREATOR' : (data.accountType === 'BUSINESS' ? 'BUSINESS' : (existing?.accountType || 'BUSINESS'));
+
+    const parseOptionalCount = (val: unknown, fallback: number | null): number | null => {
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+        return Math.floor(val);
+      }
+      if (typeof val === 'string' && val.trim() !== '' && /^\d+$/.test(val.trim())) {
+        return parseInt(val.trim(), 10);
+      }
+      return fallback;
+    };
+
+    const existingAuthMode = existing?.authMode === 'META_OAUTH' ? 'META_OAUTH' : 'MANUAL';
 
     const account: InstagramAccount = {
       id: existing?.id || `ig_${crypto.randomBytes(5).toString('hex')}`,
       ownerUid: resolvedOwnerUid,
-      businessId: existing?.businessId || data.businessId || `campus_${Date.now()}`,
+      businessId: existing?.businessId || data.businessId || `biz_${resolvedOwnerUid.slice(0, 8)}`,
+      ...(existing?.igUserId ? { igUserId: existing.igUserId } : {}),
+      ...(existing?.pageId ? { pageId: existing.pageId } : {}),
       username: cleanHandle,
       displayName: displayTitle,
       profilePictureUrl: resolvedPictureUrl,
-      accountType: data.accountType || existing?.accountType || 'BUSINESS',
-      followersCount: existing?.followersCount ?? null,
-      followingCount: existing?.followingCount ?? null,
-      mediaCount: existing?.mediaCount ?? null,
+      accountType,
+      followersCount: parseOptionalCount(data.followersCount, existing?.followersCount ?? null),
+      followingCount: parseOptionalCount(data.followingCount, existing?.followingCount ?? null),
+      mediaCount: parseOptionalCount(data.mediaCount, existing?.mediaCount ?? null),
       reach28d: existing?.reach28d ?? null,
       impressions28d: existing?.impressions28d ?? null,
       interactions28d: existing?.interactions28d ?? null,
-      status: existing?.authMode === 'META_OAUTH' ? existing.status : 'DISCONNECTED',
-      authMode: existing?.authMode === 'META_OAUTH' ? 'META_OAUTH' : 'NOT_AUTHENTICATED',
+      status: existingAuthMode === 'META_OAUTH' ? (existing?.status || 'CONNECTED') : 'CONNECTED',
+      authMode: existingAuthMode,
       connectedAt: existing?.connectedAt || nowIso,
       tokenExpiresAt: existing?.tokenExpiresAt || '',
-      permissions: existing?.permissions || [],
+      lastSyncedAt: existing?.lastSyncedAt || nowIso,
+      syncError: undefined,
+      permissions: existing?.permissions && existing.permissions.length > 0
+        ? existing.permissions
+        : ['workspace_publish', 'workspace_comments', 'workspace_messages', 'workspace_insights'],
       ...(data.universityId ? { universityId: data.universityId } : existing?.universityId ? { universityId: existing.universityId } : {}),
       ...(data.universityName ? { universityName: data.universityName } : existing?.universityName ? { universityName: existing.universityName } : {})
     };
@@ -893,16 +915,85 @@ class Database {
     sqliteStorage.upsertInstagramAccount(account);
 
     this.logAudit({
-      actorUid,
+      actorUid: resolvedOwnerUid,
       actorEmail,
       actorRole,
-      action: 'INSTAGRAM_CAMPUS_HANDLE_LINKED',
+      action: existingAuthMode === 'META_OAUTH' ? 'INSTAGRAM_OAUTH_CONNECTED' : 'INSTAGRAM_MANUAL_CONNECTED',
       targetType: 'USER',
       targetId: account.id,
-      details: `Admin linked campus Instagram handle @${account.username} (awaiting Meta OAuth authorization)`
+      details: `Connected ${account.accountType} Instagram account @${account.username} (${existingAuthMode})`
     });
 
     return account;
+  }
+
+  public updateInstagramAccount(
+    id: string,
+    updates: Partial<InstagramAccount>,
+    actorEmail = 'system',
+    actorRole: 'Admin' | 'Student' = 'Admin',
+    actorUid = 'admin'
+  ): InstagramAccount {
+    const acc = sqliteStorage.getInstagramAccountById(id);
+    if (!acc) {
+      throw new Error('Instagram account not found.');
+    }
+    if (actorRole !== 'Admin' && acc.ownerUid !== actorUid) {
+      throw new Error('Forbidden: you do not own this Instagram account.');
+    }
+
+    const nextAccountType: 'BUSINESS' | 'CREATOR' =
+      updates.accountType === 'CREATOR' ? 'CREATOR' : (updates.accountType === 'BUSINESS' ? 'BUSINESS' : acc.accountType);
+    const nextDisplayName =
+      typeof updates.displayName === 'string' && updates.displayName.trim()
+        ? updates.displayName.trim().slice(0, 80)
+        : acc.displayName;
+    let nextPictureUrl = acc.profilePictureUrl;
+    if (typeof updates.profilePictureUrl === 'string') {
+      if (!updates.profilePictureUrl.trim()) {
+        nextPictureUrl = '';
+      } else {
+        const picCheck = validateSafeHttpUrl(updates.profilePictureUrl);
+        if (!picCheck.valid) throw new Error(`Invalid profilePictureUrl: ${picCheck.reason}`);
+        nextPictureUrl = picCheck.normalized || acc.profilePictureUrl;
+      }
+    }
+
+    const nextAuthMode: InstagramAccount['authMode'] =
+      acc.authMode === 'META_OAUTH' ? 'META_OAUTH' : 'MANUAL';
+    const nextStatus: InstagramAccount['status'] =
+      updates.status === 'CONNECTED' && nextAuthMode === 'MANUAL'
+        ? 'CONNECTED'
+        : acc.status;
+
+    const updated: InstagramAccount = {
+      ...acc,
+      displayName: nextDisplayName,
+      accountType: nextAccountType,
+      profilePictureUrl: nextPictureUrl,
+      followersCount:
+        typeof updates.followersCount === 'number' && Number.isFinite(updates.followersCount) && updates.followersCount >= 0
+          ? Math.floor(updates.followersCount)
+          : acc.followersCount,
+      ...(typeof updates.universityId === 'string' ? { universityId: updates.universityId } : {}),
+      ...(typeof updates.universityName === 'string' ? { universityName: updates.universityName } : {}),
+      authMode: nextAuthMode,
+      status: nextStatus,
+      syncError: undefined,
+      lastSyncedAt: new Date().toISOString()
+    };
+
+    const saved = sqliteStorage.upsertInstagramAccount(updated);
+    this.logAudit({
+      actorUid,
+      actorEmail,
+      actorRole,
+      action: 'INSTAGRAM_ACCOUNT_UPDATED',
+      targetType: 'USER',
+      targetId: saved.id,
+      details: `Updated Instagram ${saved.accountType} account @${saved.username}`
+    });
+    return saved;
   }
 
   public refreshInstagramAccount(
@@ -920,6 +1011,23 @@ class Database {
     if (actorRole !== 'Admin' && acc.ownerUid !== actorUid) {
       throw new Error('Forbidden: you do not own this Instagram account.');
     }
+    if (acc.authMode === 'MANUAL') {
+      acc.lastSyncedAt = new Date().toISOString();
+      acc.syncError = undefined;
+      sqliteStorage.upsertInstagramAccount(acc);
+
+      this.logAudit({
+        actorUid,
+        actorEmail,
+        actorRole,
+        action: 'INSTAGRAM_SYNC_REFRESHED',
+        targetType: 'USER',
+        targetId: acc.id,
+        details: `Refreshed manual Instagram workspace account @${acc.username}`
+      });
+      return acc;
+    }
+
     const hasToken = Boolean(sqliteStorage.getInstagramAccountToken(acc.id));
     if (!hasToken || !acc.igUserId) {
       throw new Error('No Meta OAuth token is active for this account. Complete Meta OAuth authorization to sync.');

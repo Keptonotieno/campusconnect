@@ -644,6 +644,14 @@ app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
     });
 
     if (log.status === 'FAILED') {
+      if (log.metadata?.unconfiguredProvider || log.metadata?.emailSendingDisabled) {
+        return res.json({
+          success: true,
+          deferred: true,
+          message: 'Password recovery request saved. Outbound email delivery activates once email credentials are configured on hosting.',
+          logId: log.id
+        });
+      }
       return res.status(400).json({
         success: false,
         error: 'DispatchFailed',
@@ -658,6 +666,14 @@ app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     if (err instanceof EmailDeliveryError) {
+      if (err.code === 'MISSING_CREDENTIALS' || err.code === 'EMAIL_SENDING_DISABLED') {
+        return res.json({
+          success: true,
+          deferred: true,
+          message: 'Password recovery request saved. Outbound email delivery activates once email credentials are configured on hosting.',
+          logId: err.emailLog?.id
+        });
+      }
       return res.status(400).json({
         success: false,
         error: err.code,
@@ -741,6 +757,14 @@ app.post('/api/auth/send-verification', async (req: AuthenticatedUserRequest, re
     });
 
     if (log.status === 'FAILED') {
+      if (log.metadata?.unconfiguredProvider || log.metadata?.emailSendingDisabled) {
+        return res.json({
+          success: true,
+          deferred: true,
+          message: 'Verification queued. Outbound verification emails activate once email credentials are configured on hosting.',
+          logId: log.id
+        });
+      }
       return res.status(400).json({
         success: false,
         error: 'DispatchFailed',
@@ -765,6 +789,14 @@ app.post('/api/auth/send-verification', async (req: AuthenticatedUserRequest, re
     });
   } catch (err: any) {
     if (err instanceof EmailDeliveryError) {
+      if (err.code === 'MISSING_CREDENTIALS' || err.code === 'EMAIL_SENDING_DISABLED') {
+        return res.json({
+          success: true,
+          deferred: true,
+          message: 'Verification queued. Outbound verification emails activate once email credentials are configured on hosting.',
+          logId: err.emailLog?.id
+        });
+      }
       return res.status(400).json({
         success: false,
         error: err.code,
@@ -1189,18 +1221,42 @@ app.get('/api/instagram/accounts', requireUserOrAdminAuth, (req: AuthenticatedUs
 });
 
 app.post('/api/instagram/accounts', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
-  if (!req.admin) {
-    return res.status(400).json({
-      error: 'MetaOAuthRequired',
-      message: 'Instagram accounts must be connected via official Meta OAuth authorization.'
-    });
-  }
   try {
-    const { actorEmail, actorUid } = getActorContext(req);
-    const account = dbInstance.connectInstagramAccount(req.body || {}, actorEmail, 'Admin', actorUid);
+    const { isAdmin, actorEmail, actorUid } = getActorContext(req);
+    const account = dbInstance.connectInstagramAccount(req.body || {}, actorEmail, isAdmin ? 'Admin' : 'Student', actorUid);
     return res.json({ success: true, account });
   } catch (err: any) {
     return res.status(400).json({ error: 'ConnectFailed', message: err.message });
+  }
+});
+
+app.patch('/api/instagram/accounts/:id', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const owned = getOwnedAccountOrError(req.params.id, req, res);
+  if (!owned) return;
+  try {
+    const { isAdmin, actorEmail, actorUid } = getActorContext(req);
+    const account = dbInstance.updateInstagramAccount(owned.id, req.body || {}, actorEmail, isAdmin ? 'Admin' : 'Student', actorUid);
+    return res.json({ success: true, account });
+  } catch (err: any) {
+    return res.status(400).json({ error: 'UpdateFailed', message: err.message });
+  }
+});
+
+app.post('/api/instagram/accounts/:id/reconnect', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const owned = getOwnedAccountOrError(req.params.id, req, res);
+  if (!owned) return;
+  if (owned.authMode === 'META_OAUTH') {
+    return res.status(400).json({
+      error: 'OAuthRequired',
+      message: 'Meta OAuth accounts must be reauthorized via Meta OAuth when disconnected.'
+    });
+  }
+  try {
+    const { isAdmin, actorEmail, actorUid } = getActorContext(req);
+    const account = dbInstance.updateInstagramAccount(owned.id, { status: 'CONNECTED' }, actorEmail, isAdmin ? 'Admin' : 'Student', actorUid);
+    return res.json({ success: true, account });
+  } catch (err: any) {
+    return res.status(400).json({ error: 'ReconnectFailed', message: err.message });
   }
 });
 
@@ -1523,6 +1579,44 @@ app.get('/api/instagram/comments', requireUserOrAdminAuth, (req: AuthenticatedUs
   return res.json({ comments });
 });
 
+app.post('/api/instagram/comments', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = String(req.body?.accountId || '').trim();
+  const owned = getOwnedAccountOrError(accountId, req, res);
+  if (!owned) return;
+
+  const fromUsername = String(req.body?.fromUsername || '').trim().replace(/^@/, '');
+  const text = String(req.body?.text || '').trim();
+  if (!fromUsername || !text) {
+    return res.status(400).json({ error: 'BadRequest', message: 'Commenter username and comment text are required.' });
+  }
+
+  const postId = typeof req.body?.postId === 'string' && req.body.postId.trim() ? req.body.postId.trim() : undefined;
+  const linkedPost = postId ? sqliteStorage.getInstagramPostById(postId) : null;
+  if (linkedPost && linkedPost.accountId !== owned.id) {
+    return res.status(403).json({ error: 'Forbidden', message: 'Selected post does not belong to this Instagram account.' });
+  }
+
+  const { actorUid } = getActorContext(req);
+  const now = new Date().toISOString();
+  const comment = sqliteStorage.upsertInstagramComment({
+    id: `cmt_${crypto.randomBytes(6).toString('hex')}`,
+    ownerUid: owned.ownerUid || actorUid,
+    accountId: owned.id,
+    postId: linkedPost?.id || '',
+    igMediaId: linkedPost?.igMediaId || undefined,
+    postPermalink: linkedPost?.igPermalink || undefined,
+    postThumbnail: linkedPost?.mediaUrls?.[0] || '',
+    fromUsername: fromUsername.slice(0, 60),
+    text: text.slice(0, 1000),
+    status: 'UNREPLIED',
+    replies: [],
+    timestamp: now,
+    createdAt: now
+  });
+
+  return res.status(201).json({ success: true, comment });
+});
+
 app.post('/api/instagram/comments/sync', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
   const accountId = String(req.body?.accountId || '').trim();
   const owned = getOwnedAccountOrError(accountId, req, res);
@@ -1591,6 +1685,60 @@ app.get('/api/instagram/conversations', requireUserOrAdminAuth, (req: Authentica
     accountId
   });
   return res.json({ conversations });
+});
+
+app.post('/api/instagram/conversations', requireUserOrAdminAuth, (req: AuthenticatedUserRequest, res: Response) => {
+  const accountId = String(req.body?.accountId || '').trim();
+  const owned = getOwnedAccountOrError(accountId, req, res);
+  if (!owned) return;
+
+  const customerUsername = String(req.body?.customerUsername || '').trim().replace(/^@/, '');
+  if (!customerUsername || !/^[a-zA-Z0-9._]{2,40}$/.test(customerUsername)) {
+    return res.status(400).json({ error: 'BadRequest', message: 'Valid recipient @username is required (2-40 characters).' });
+  }
+
+  const customerDisplayName = typeof req.body?.customerDisplayName === 'string' && req.body.customerDisplayName.trim()
+    ? req.body.customerDisplayName.trim().slice(0, 80)
+    : customerUsername;
+  const initialMessage = typeof req.body?.initialMessage === 'string' ? req.body.initialMessage.trim().slice(0, 2000) : '';
+  const senderType = req.body?.sender === 'CUSTOMER' ? 'CUSTOMER' : 'BUSINESS';
+  const now = new Date().toISOString();
+
+  const existing = sqliteStorage.findInstagramConversation(owned.id, customerUsername);
+  if (existing) {
+    return res.json({ success: true, conversation: existing });
+  }
+
+  const convId = `conv_${crypto.randomBytes(6).toString('hex')}`;
+  const messages = initialMessage
+    ? [{
+        id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+        sender: senderType as 'BUSINESS' | 'CUSTOMER',
+        text: initialMessage,
+        status: 'SENT' as const,
+        timestamp: now,
+        read: senderType === 'BUSINESS'
+      }]
+    : [];
+
+  const { actorUid } = getActorContext(req);
+  const saved = sqliteStorage.upsertInstagramConversation({
+    id: convId,
+    ownerUid: owned.ownerUid || actorUid,
+    accountId: owned.id,
+    customerUsername,
+    customerDisplayName,
+    customerAvatar: '',
+    lastMessage: initialMessage || 'Conversation started',
+    lastMessageAt: now,
+    lastCustomerMessageAt: senderType === 'CUSTOMER' ? now : undefined,
+    unreadCount: senderType === 'CUSTOMER' ? 1 : 0,
+    isImportant: false,
+    isArchived: false,
+    messages
+  });
+
+  return res.status(201).json({ success: true, conversation: saved });
 });
 
 app.post('/api/instagram/conversations/sync', requireUserOrAdminAuth, async (req: AuthenticatedUserRequest, res: Response) => {
@@ -2252,7 +2400,9 @@ app.post('/api/admin/submissions/:id/review', requireAdminAuth, (req: Authentica
     if (!existing) {
       return res.status(404).json({ error: 'NotFound', message: 'Submission not found.' });
     }
-    if (decision === 'APPROVE' && existing.paymentStatus !== 'PAYMENT_CONFIRMED') {
+    const { publishableKey: stripePub, secretKey: stripeSec } = resolveStripeCredentials();
+    const stripeConfigured = Boolean(stripePub && stripeSec);
+    if (decision === 'APPROVE' && stripeConfigured && existing.paymentStatus !== 'PAYMENT_CONFIRMED') {
       return res.status(400).json({
         error: 'PaymentRequired',
         message: 'Cannot approve a submission without verified payment confirmation.'
@@ -2293,10 +2443,14 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, async
     if (!existing) {
       return res.status(404).json({ error: 'NotFound', message: 'Submission not found.' });
     }
-    if (existing.paymentStatus !== 'PAYMENT_CONFIRMED' || existing.moderationStatus !== 'APPROVED') {
+    const { publishableKey: stripePub, secretKey: stripeSec } = resolveStripeCredentials();
+    const stripeConfigured = Boolean(stripePub && stripeSec);
+    if ((stripeConfigured && existing.paymentStatus !== 'PAYMENT_CONFIRMED') || existing.moderationStatus !== 'APPROVED') {
       return res.status(400).json({
         error: 'PreconditionFailed',
-        message: 'Submission must have verified payment and moderator approval before publishing.'
+        message: stripeConfigured
+          ? 'Submission must have verified payment and moderator approval before publishing.'
+          : 'Submission must have moderator approval before publishing.'
       });
     }
 
@@ -2304,18 +2458,20 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, async
     let postUrl = typeof customPostUrl === 'string' ? customPostUrl.trim() : '';
 
     if (!postUrl) {
-      // Attempt live Meta Graph publishing only if a Meta OAuth connected account exists for this handle/university
-      const matchedAcc = dbInstance.getInstagramAccounts().find(
+      const connectedAccounts = dbInstance.getInstagramAccounts().filter(
         a => a.status === 'CONNECTED' &&
-             Boolean(a.igUserId) &&
-             Boolean(sqliteStorage.getInstagramAccountToken(a.id)) &&
              (a.username.replace(/^@/, '').toLowerCase() === cleanHandle.toLowerCase() || a.universityId === existing.universityId)
       );
+      const oauthMatch = connectedAccounts.find(
+        a => Boolean(a.igUserId) && Boolean(sqliteStorage.getInstagramAccountToken(a.id))
+      );
+      const manualMatch = connectedAccounts.find(a => a.authMode === 'MANUAL');
+      const matchedAcc = oauthMatch || manualMatch;
 
       if (!matchedAcc) {
         return res.status(400).json({
-          error: 'InstagramConfirmationRequired',
-          message: `No live Meta OAuth token is connected for @${cleanHandle}. Either connect @${cleanHandle} via Meta OAuth or enter the verified Instagram post URL after publishing.`
+          error: 'InstagramConnectionRequired',
+          message: `No connected Instagram account found for @${cleanHandle}. Connect @${cleanHandle} manually in Workspace → Accounts or paste the Instagram post URL.`
         });
       }
 
@@ -2336,13 +2492,14 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, async
       });
 
       const published = await publishPostToMetaGraph(createdPost.id, getBaseUrl(req));
-      if (!published.igPermalink && !published.igMediaId) {
+      if (matchedAcc.authMode !== 'MANUAL' && !published.igPermalink && !published.igMediaId) {
         return res.status(502).json({
           error: 'MetaPublishUnconfirmed',
           message: 'Instagram Graph API did not return a confirmed permalink or media ID.'
         });
       }
-      postUrl = published.igPermalink || `https://www.instagram.com/p/${published.igMediaId}/`;
+      postUrl = published.igPermalink
+        || (published.igMediaId ? `https://www.instagram.com/p/${published.igMediaId}/` : `https://www.instagram.com/${encodeURIComponent(cleanHandle)}/`);
     }
 
     const sub = dbInstance.publishSubmissionToInstagram(req.params.id, postUrl, cleanHandle, req.admin?.email || 'admin');

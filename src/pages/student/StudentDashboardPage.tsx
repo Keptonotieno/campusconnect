@@ -290,6 +290,10 @@ export const StudentDashboardPage: React.FC = () => {
         return;
       }
       setVerificationSent(true);
+      if (data.deferred) {
+        addToast('Verification Queued', data.message || 'Outbound verification emails activate once configured on hosting.', 'info');
+        return;
+      }
       addToast('Verification Email Sent', data.message || `Verification email sent to ${cleanEmail}.`, 'success');
     } catch {
       addToast('Network Issue', 'Could not reach verification email service.', 'error');

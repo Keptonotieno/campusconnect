@@ -225,7 +225,7 @@ export interface InstagramAccount {
   impressions28d: number | null;
   interactions28d: number | null;
   status: 'CONNECTED' | 'EXPIRING_SOON' | 'EXPIRED' | 'DISCONNECTED';
-  authMode?: 'META_OAUTH' | 'NOT_AUTHENTICATED';
+  authMode?: 'META_OAUTH' | 'MANUAL' | 'NOT_AUTHENTICATED';
   connectedAt: string;
   tokenExpiresAt: string;
   lastSyncedAt?: string;

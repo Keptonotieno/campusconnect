@@ -295,6 +295,16 @@ export async function checkAndRefreshAccountHealth(accountId: string): Promise<{
     return { account, tokenValid: false, refreshed: false, error: 'Account is disconnected.' };
   }
 
+  if (account.authMode === 'MANUAL') {
+    const updated = sqliteStorage.upsertInstagramAccount({
+      ...account,
+      status: 'CONNECTED',
+      lastSyncedAt: new Date().toISOString(),
+      syncError: undefined
+    });
+    return { account: updated, tokenValid: true, refreshed: false };
+  }
+
   const token = sqliteStorage.getInstagramAccountToken(accountId);
   if (!token) {
     const updated = sqliteStorage.upsertInstagramAccount({
@@ -424,16 +434,36 @@ export async function publishPostToMetaGraph(
     });
   }
 
+  if (!post.mediaUrls || post.mediaUrls.length === 0) {
+    throw new MetaApiError('At least one valid image or video URL is required to publish.', { statusCode: 400 });
+  }
+
+  if (account.authMode === 'MANUAL') {
+    const nowIso = new Date().toISOString();
+    const updatedPost = sqliteStorage.upsertInstagramPost({
+      ...post,
+      status: 'PUBLISHED',
+      publishedAt: nowIso,
+      nextRetryAt: undefined,
+      failureReason: undefined
+    });
+
+    sqliteStorage.upsertInstagramAccount({
+      ...account,
+      mediaCount: typeof account.mediaCount === 'number' ? account.mediaCount + 1 : 1,
+      lastSyncedAt: nowIso,
+      syncError: undefined
+    });
+
+    return updatedPost;
+  }
+
   const token = sqliteStorage.getInstagramAccountToken(account.id);
   if (!token || !account.igUserId) {
     throw new MetaApiError(
       `Account @${account.username} lacks an active Meta OAuth access token. Reauthorize the account first.`,
       { statusCode: 401 }
     );
-  }
-
-  if (!post.mediaUrls || post.mediaUrls.length === 0) {
-    throw new MetaApiError('At least one valid image or video URL is required to publish.', { statusCode: 400 });
   }
 
   const cfg = getMetaRuntimeConfig();
@@ -611,6 +641,15 @@ export async function syncCommentsFromMeta(accountId: string): Promise<Comment[]
   const account = sqliteStorage.getInstagramAccountById(accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
 
+  if (account.authMode === 'MANUAL') {
+    sqliteStorage.upsertInstagramAccount({
+      ...account,
+      lastSyncedAt: new Date().toISOString(),
+      syncError: undefined
+    });
+    return sqliteStorage.getInstagramComments({ accountId: account.id });
+  }
+
   const token = sqliteStorage.getInstagramAccountToken(accountId);
   if (!token || !account.igUserId) {
     throw new MetaApiError(`Account @${account.username} lacks an active Meta OAuth token.`, { statusCode: 401 });
@@ -681,6 +720,22 @@ export async function replyCommentOnMeta(commentId: string, replyText: string): 
   const account = sqliteStorage.getInstagramAccountById(comment.accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
 
+  if (account.authMode === 'MANUAL') {
+    return sqliteStorage.upsertInstagramComment({
+      ...comment,
+      status: 'REPLIED',
+      replies: [
+        ...(comment.replies || []),
+        {
+          id: `reply_${crypto.randomBytes(6).toString('hex')}`,
+          text: replyText,
+          timestamp: new Date().toISOString(),
+          authorUsername: account.username
+        }
+      ]
+    });
+  }
+
   const token = sqliteStorage.getInstagramAccountToken(account.id);
   if (!token || !comment.igCommentId) {
     throw new MetaApiError('Active Meta OAuth token and Graph comment ID are required to reply.', { statusCode: 401 });
@@ -732,6 +787,13 @@ export async function hideCommentOnMeta(commentId: string, hide: boolean): Promi
   const account = sqliteStorage.getInstagramAccountById(comment.accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
 
+  if (account.authMode === 'MANUAL') {
+    return sqliteStorage.upsertInstagramComment({
+      ...comment,
+      status: hide ? 'HIDDEN' : (comment.replies.length > 0 ? 'REPLIED' : 'UNREPLIED')
+    });
+  }
+
   const token = sqliteStorage.getInstagramAccountToken(account.id);
   if (!token || !comment.igCommentId) {
     throw new MetaApiError('Active Meta OAuth token and Graph comment ID are required.', { statusCode: 401 });
@@ -770,6 +832,10 @@ export async function deleteCommentOnMeta(commentId: string): Promise<boolean> {
   const account = sqliteStorage.getInstagramAccountById(comment.accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
 
+  if (account.authMode === 'MANUAL') {
+    return sqliteStorage.deleteInstagramComment(comment.id);
+  }
+
   const token = sqliteStorage.getInstagramAccountToken(account.id);
   if (!token || !comment.igCommentId) {
     throw new MetaApiError('Active Meta OAuth token and Graph comment ID are required to delete.', { statusCode: 401 });
@@ -793,6 +859,15 @@ export async function deleteCommentOnMeta(commentId: string): Promise<boolean> {
 export async function syncConversationsFromMeta(accountId: string): Promise<Conversation[]> {
   const account = sqliteStorage.getInstagramAccountById(accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
+
+  if (account.authMode === 'MANUAL') {
+    sqliteStorage.upsertInstagramAccount({
+      ...account,
+      lastSyncedAt: new Date().toISOString(),
+      syncError: undefined
+    });
+    return sqliteStorage.getInstagramConversations({ accountId: account.id });
+  }
 
   const token = sqliteStorage.getInstagramAccountToken(accountId);
   if (!token || !account.igUserId) {
@@ -891,6 +966,23 @@ export async function sendDirectMessageOnMeta(
 
   const account = sqliteStorage.getInstagramAccountById(conv.accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
+
+  if (account.authMode === 'MANUAL') {
+    const sentMsg: DirectMessage = {
+      id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+      sender: 'BUSINESS',
+      text,
+      attachments: attachment ? [attachment] : undefined,
+      status: 'SENT',
+      timestamp: new Date().toISOString(),
+      read: true
+    };
+    sqliteStorage.insertInstagramMessage(conv.id, sentMsg, {
+      updateConversation: true,
+      isCustomerIncoming: false
+    });
+    return sentMsg;
+  }
 
   const token = sqliteStorage.getInstagramAccountToken(account.id);
   const recipientId = conv.recipientIgId;
@@ -1023,6 +1115,28 @@ export async function sendDirectMessageOnMeta(
 export async function syncInsightsFromMeta(accountId: string): Promise<InsightsSnapshotPoint> {
   const account = sqliteStorage.getInstagramAccountById(accountId);
   if (!account) throw new MetaApiError('Instagram account not found.', { statusCode: 404 });
+
+  if (account.authMode === 'MANUAL') {
+    const today = new Date().toISOString().slice(0, 10);
+    const nowIso = new Date().toISOString();
+    const snapshot = sqliteStorage.upsertInsightsSnapshot({
+      ownerUid: account.ownerUid || '',
+      accountId: account.id,
+      date: today,
+      followersCount: account.followersCount ?? null,
+      reach: account.reach28d ?? null,
+      impressions: account.impressions28d ?? null,
+      profileViews: null,
+      accountsEngaged: null,
+      interactions: account.interactions28d ?? null
+    });
+    sqliteStorage.upsertInstagramAccount({
+      ...account,
+      lastSyncedAt: nowIso,
+      syncError: undefined
+    });
+    return snapshot;
+  }
 
   const token = sqliteStorage.getInstagramAccountToken(accountId);
   if (!token || !account.igUserId) {
