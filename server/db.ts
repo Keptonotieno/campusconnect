@@ -58,7 +58,10 @@ import {
   sha256Hex,
   timingSafeEqualStr,
   validateSafeHttpUrl,
-  sanitizeHexColor
+  sanitizeHexColor,
+  validateSafeSmtpHost,
+  sanitizeInstagramHandle,
+  stripEmailHeaderCrlf
 } from './security';
 
 export { EmailDeliveryError };
@@ -667,9 +670,9 @@ class Database {
       throw new Error(`A campus with the slug "${slug}" already exists. Please choose a unique name or slug.`);
     }
 
-    const cleanHandle = data.instagramHandle
-      ? (data.instagramHandle.startsWith('@') ? data.instagramHandle : `@${data.instagramHandle}`)
-      : `@${slug.replace(/-/g, '_')}_campusconnect`;
+    const fallbackHandle = `${slug.replace(/-/g, '_')}_campusconnect`;
+    const safeHandleBare = sanitizeInstagramHandle(data.instagramHandle || fallbackHandle, fallbackHandle);
+    const cleanHandle = `@${safeHandleBare}`;
 
     const assertOptionalHttpsUrl = (val?: string, label = 'URL'): string | undefined => {
       if (!val || !val.trim()) return undefined;
@@ -724,25 +727,46 @@ class Database {
       throw new Error(`Campus with id "${id}" not found.`);
     }
 
-    if (updates.slug && updates.slug !== campus.slug) {
-      const slugTaken = sqliteStorage.getCampusBySlug(updates.slug);
-      if (slugTaken && slugTaken.id !== campus.id) {
-        throw new Error(`The slug "${updates.slug}" is already in use by another campus.`);
+    const sanitizedUpdates: Partial<University> = {};
+    if (typeof updates.name === 'string' && updates.name.trim().length >= 2) {
+      sanitizedUpdates.name = updates.name.trim().slice(0, 140);
+    }
+    if (typeof updates.slug === 'string' && updates.slug.trim()) {
+      const cleanSlug = updates.slug.toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
+      if (cleanSlug.length < 2) throw new Error('Invalid campus slug.');
+      if (cleanSlug !== campus.slug) {
+        const slugTaken = sqliteStorage.getCampusBySlug(cleanSlug);
+        if (slugTaken && slugTaken.id !== campus.id) {
+          throw new Error(`The slug "${cleanSlug}" is already in use by another campus.`);
+        }
       }
+      sanitizedUpdates.slug = cleanSlug;
+    }
+    if (typeof updates.description === 'string') sanitizedUpdates.description = updates.description.trim().slice(0, 2000);
+    if (typeof updates.location === 'string') sanitizedUpdates.location = updates.location.trim().slice(0, 160);
+    if (typeof updates.tagline === 'string') sanitizedUpdates.tagline = updates.tagline.trim().slice(0, 200);
+    if (typeof updates.established === 'string') sanitizedUpdates.established = updates.established.trim().slice(0, 20);
+    if (typeof updates.classYear === 'string') sanitizedUpdates.classYear = updates.classYear.trim().slice(0, 20);
+    if (typeof updates.communityEnabled === 'boolean') sanitizedUpdates.communityEnabled = updates.communityEnabled;
+    if (typeof updates.studentCount === 'number' && Number.isFinite(updates.studentCount) && updates.studentCount >= 0) {
+      sanitizedUpdates.studentCount = Math.floor(updates.studentCount);
+    }
+    if (typeof updates.instagramHandle === 'string' && updates.instagramHandle.trim()) {
+      const safeBare = sanitizeInstagramHandle(updates.instagramHandle, campus.instagramHandle.replace(/^@/, ''));
+      sanitizedUpdates.instagramHandle = `@${safeBare}`;
     }
 
-    const sanitizedUpdates: Partial<University> = { ...updates };
     for (const field of ['logoUrl', 'coverUrl', 'officialWebsiteUrl', 'instagramProfileUrl'] as const) {
-      if (typeof sanitizedUpdates[field] === 'string' && sanitizedUpdates[field]!.trim()) {
-        const check = validateSafeHttpUrl(sanitizedUpdates[field]!, { allowHttp: false, allowRelative: true });
+      if (typeof updates[field] === 'string' && updates[field]!.trim()) {
+        const check = validateSafeHttpUrl(updates[field]!, { allowHttp: false, allowRelative: true });
         if (!check.valid) throw new Error(`Invalid ${field}: ${check.reason}`);
         sanitizedUpdates[field] = check.normalized;
       }
     }
-    if (sanitizedUpdates.primaryColor) sanitizedUpdates.primaryColor = sanitizeHexColor(sanitizedUpdates.primaryColor, campus.primaryColor);
-    if (sanitizedUpdates.accentColor) sanitizedUpdates.accentColor = sanitizeHexColor(sanitizedUpdates.accentColor, campus.accentColor);
-    if (sanitizedUpdates.gradientFrom) sanitizedUpdates.gradientFrom = sanitizeHexColor(sanitizedUpdates.gradientFrom, campus.gradientFrom || '#004B87');
-    if (sanitizedUpdates.gradientTo) sanitizedUpdates.gradientTo = sanitizeHexColor(sanitizedUpdates.gradientTo, campus.gradientTo || '#002D54');
+    if (typeof updates.primaryColor === 'string') sanitizedUpdates.primaryColor = sanitizeHexColor(updates.primaryColor, campus.primaryColor);
+    if (typeof updates.accentColor === 'string') sanitizedUpdates.accentColor = sanitizeHexColor(updates.accentColor, campus.accentColor);
+    if (typeof updates.gradientFrom === 'string') sanitizedUpdates.gradientFrom = sanitizeHexColor(updates.gradientFrom, campus.gradientFrom || '#004B87');
+    if (typeof updates.gradientTo === 'string') sanitizedUpdates.gradientTo = sanitizeHexColor(updates.gradientTo, campus.gradientTo || '#002D54');
 
     const updatedCampus: University = {
       ...campus,
@@ -1398,6 +1422,14 @@ class Database {
     return { verified: true, user: this.sanitizeUser(updated as any) };
   }
 
+  public invalidateVerificationCodes(email: string): void {
+    sqliteStorage.invalidateAuthTokens(email, 'EMAIL_VERIFY');
+  }
+
+  public resetRateLimit(key: string): void {
+    sqliteStorage.resetRateLimit(key);
+  }
+
   public issuePasswordResetToken(email: string): string | null {
     const cleanEmail = email.toLowerCase().trim();
     const existing = sqliteStorage.getUserByEmail(cleanEmail);
@@ -1532,7 +1564,7 @@ class Database {
       throw new Error(`Invalid Instagram post URL: ${check.reason}`);
     }
     const finalPostUrl = check.normalized;
-    const normalizedHandle = (cleanHandle || sub.universityInstagramHandle || 'campusconnect').replace(/^@/, '');
+    const normalizedHandle = sanitizeInstagramHandle(cleanHandle || sub.universityInstagramHandle || 'campusconnect');
 
     sub.publishingStatus = 'PUBLISHED';
     sub.instagramPostUrl = finalPostUrl;
@@ -1571,7 +1603,28 @@ class Database {
   }
 
   public saveCentralEmailConfig(updates: Partial<CentralEmailConfig>): CentralEmailConfig {
-    const saved = sqliteStorage.saveCentralEmailConfig(updates);
+    const cleanUpdates: Partial<CentralEmailConfig> = { ...updates };
+    if (typeof cleanUpdates.smtpHost === 'string' && cleanUpdates.smtpHost.trim() !== '') {
+      const hostCheck = validateSafeSmtpHost(cleanUpdates.smtpHost, cleanUpdates.smtpPort);
+      if (!hostCheck.valid) {
+        throw new Error(hostCheck.reason || 'Invalid or disallowed SMTP host.');
+      }
+      cleanUpdates.smtpHost = hostCheck.host;
+      if (cleanUpdates.smtpPort !== undefined) {
+        cleanUpdates.smtpPort = hostCheck.port;
+      }
+    }
+    if (typeof cleanUpdates.senderEmail === 'string') {
+      cleanUpdates.senderEmail = stripEmailHeaderCrlf(cleanUpdates.senderEmail).toLowerCase();
+    }
+    if (typeof cleanUpdates.senderName === 'string') {
+      cleanUpdates.senderName = stripEmailHeaderCrlf(cleanUpdates.senderName).slice(0, 120);
+    }
+    if (typeof cleanUpdates.replyTo === 'string') {
+      cleanUpdates.replyTo = stripEmailHeaderCrlf(cleanUpdates.replyTo).toLowerCase();
+    }
+
+    const saved = sqliteStorage.saveCentralEmailConfig(cleanUpdates);
 
     // Bidirectional sync with integrations['email_transactional']
     try {
@@ -1644,14 +1697,34 @@ class Database {
 
   public saveUniversityEmailIdentity(identity: UniversityEmailIdentity): UniversityEmailIdentity {
     // Requirement 8: Never store per-university Resend accounts or API keys
-    const sanitized = { ...identity } as Record<string, any>;
-    delete sanitized.apiKey;
-    delete sanitized.resendApiKey;
-    delete sanitized.smtpPass;
-    delete sanitized.smtpPassword;
-    delete sanitized.smtpUser;
-    delete sanitized.smtpHost;
-    return sqliteStorage.saveUniversityEmailIdentity(sanitized as UniversityEmailIdentity);
+    let safeLogoUrl = identity.logoUrl?.trim() || undefined;
+    if (safeLogoUrl) {
+      const urlCheck = validateSafeHttpUrl(safeLogoUrl, { allowHttp: false, allowRelative: true });
+      if (!urlCheck.valid) throw new Error(`Invalid logoUrl: ${urlCheck.reason}`);
+      safeLogoUrl = urlCheck.normalized;
+    }
+    const cleanSenderEmail = stripEmailHeaderCrlf(identity.senderEmail || '').toLowerCase();
+    if (!cleanSenderEmail || !/^[^\s@,;<>\r\n]+@[^\s@,;<>\r\n]+\.[^\s@,;<>\r\n]{2,}$/.test(cleanSenderEmail)) {
+      throw new Error('A valid senderEmail address is required.');
+    }
+    const cleanReplyTo = identity.replyTo ? stripEmailHeaderCrlf(identity.replyTo).toLowerCase() : undefined;
+    if (cleanReplyTo && !/^[^\s@,;<>\r\n]+@[^\s@,;<>\r\n]+\.[^\s@,;<>\r\n]{2,}$/.test(cleanReplyTo)) {
+      throw new Error('Invalid replyTo email address.');
+    }
+    const sanitized: UniversityEmailIdentity = {
+      universityId: String(identity.universityId || '').trim(),
+      universitySlug: String(identity.universitySlug || identity.universityId || '').trim(),
+      universityName: stripEmailHeaderCrlf(identity.universityName || identity.universityId || '').slice(0, 140),
+      senderName: stripEmailHeaderCrlf(identity.senderName || 'CampusConnect').slice(0, 120),
+      senderEmail: cleanSenderEmail,
+      ...(cleanReplyTo ? { replyTo: cleanReplyTo } : {}),
+      ...(safeLogoUrl ? { logoUrl: safeLogoUrl } : {}),
+      ...(identity.primaryColor ? { primaryColor: sanitizeHexColor(identity.primaryColor, '#004B87') } : {}),
+      ...(identity.secondaryColor ? { secondaryColor: sanitizeHexColor(identity.secondaryColor, '#0284C7') } : {}),
+      ...(typeof identity.signature === 'string' ? { signature: identity.signature.trim().slice(0, 500) } : {}),
+      isEnabled: identity.isEnabled !== undefined ? Boolean(identity.isEnabled) : true
+    };
+    return sqliteStorage.saveUniversityEmailIdentity(sanitized);
   }
 
   public getUniversityEmailTemplates(uniId: string): UniversityEmailTemplate[] {
@@ -1663,7 +1736,26 @@ class Database {
   }
 
   public saveUniversityEmailTemplate(tpl: UniversityEmailTemplate): UniversityEmailTemplate {
-    return sqliteStorage.saveUniversityEmailTemplate(tpl);
+    let safeBtnLink = typeof tpl.buttonLink === 'string' ? tpl.buttonLink.trim() : undefined;
+    if (safeBtnLink && !safeBtnLink.includes('{{')) {
+      const linkCheck = validateSafeHttpUrl(safeBtnLink, { allowHttp: false, allowRelative: true });
+      if (!linkCheck.valid) throw new Error(`Invalid buttonLink: ${linkCheck.reason}`);
+      safeBtnLink = linkCheck.normalized;
+    }
+    const sanitized: UniversityEmailTemplate = {
+      id: tpl.id || `${tpl.universityId}_${tpl.eventType}`,
+      universityId: String(tpl.universityId || '').trim(),
+      eventType: tpl.eventType,
+      subject: stripEmailHeaderCrlf(tpl.subject || '').slice(0, 240),
+      ...(typeof tpl.preheader === 'string' ? { preheader: stripEmailHeaderCrlf(tpl.preheader).slice(0, 240) } : {}),
+      ...(typeof tpl.headline === 'string' ? { headline: tpl.headline.trim().slice(0, 240) } : {}),
+      bodyMarkdown: String(tpl.bodyMarkdown || '').slice(0, 15000),
+      ...(typeof tpl.buttonText === 'string' ? { buttonText: tpl.buttonText.trim().slice(0, 80) } : {}),
+      ...(safeBtnLink ? { buttonLink: safeBtnLink } : {}),
+      ...(typeof tpl.footerText === 'string' ? { footerText: tpl.footerText.trim().slice(0, 600) } : {}),
+      isCustom: tpl.isCustom !== undefined ? Boolean(tpl.isCustom) : true
+    };
+    return sqliteStorage.saveUniversityEmailTemplate(sanitized);
   }
 
   public deleteUniversityEmailTemplate(uniId: string, eventType: string): boolean {
@@ -1828,10 +1920,21 @@ class Database {
         throw new Error('Invalid Stripe Secret Key. It must start with sk_test_ or sk_live_.');
       }
     } else if (id === 'email_transactional') {
-      const sender = (mergedKeys.senderEmail || '').trim();
-      const senderName = (mergedKeys.senderName || '').trim();
-      const host = (mergedKeys.smtpHost || '').trim();
-      const port = parseInt(String(mergedKeys.smtpPort || '587'), 10) || 587;
+      const sender = stripEmailHeaderCrlf(mergedKeys.senderEmail || '').toLowerCase();
+      const senderName = stripEmailHeaderCrlf(mergedKeys.senderName || '').slice(0, 120);
+      const rawHost = (mergedKeys.smtpHost || '').trim();
+      let host = rawHost;
+      let port = parseInt(String(mergedKeys.smtpPort || '587'), 10) || 587;
+      if (rawHost) {
+        const hostCheck = validateSafeSmtpHost(rawHost, mergedKeys.smtpPort);
+        if (!hostCheck.valid) {
+          throw new Error(hostCheck.reason || 'Invalid or disallowed SMTP host.');
+        }
+        host = hostCheck.host!;
+        port = hostCheck.port ?? 587;
+        mergedKeys.smtpHost = host;
+        mergedKeys.smtpPort = String(port);
+      }
       const smtpUser = (mergedKeys.smtpUser || '').trim();
       const smtpPassword = (mergedKeys.smtpPassword || '').trim();
       const apiKey = (mergedKeys.apiKey || mergedKeys.resendApiKey || '').trim();
@@ -1971,9 +2074,13 @@ class Database {
           handshakeDetail = `Resend API production-ready (${masked}). Verified ${verifiedCount} domain(s), confirmed external delivery, and active webhook receiver (/api/webhooks/resend).`;
         }
       } else if (target.keys.smtpHost && target.keys.smtpUser && target.keys.smtpPassword) {
-        const port = parseInt(String(target.keys.smtpPort || '587'), 10) || 587;
+        const hostCheck = validateSafeSmtpHost(target.keys.smtpHost, target.keys.smtpPort);
+        if (!hostCheck.valid || !hostCheck.host) {
+          throw new Error(hostCheck.reason || 'SMTP host is rejected by SSRF security policy.');
+        }
+        const port = hostCheck.port ?? 587;
         const transporter = nodemailer.createTransport({
-          host: target.keys.smtpHost,
+          host: hostCheck.host,
           port,
           secure: port === 465,
           auth: {
@@ -1983,7 +2090,7 @@ class Database {
           tls: { rejectUnauthorized: true, minVersion: 'TLSv1.2' }
         });
         await transporter.verify();
-        handshakeDetail = `Live SMTP TLS handshake with ${target.keys.smtpHost}:${port} verified successfully. Sender: ${target.keys.senderEmail || 'notifications@campusconnect.app'}.`;
+        handshakeDetail = `Live SMTP TLS handshake with ${hostCheck.host}:${port} verified successfully. Sender: ${target.keys.senderEmail || 'notifications@campusconnect.app'}.`;
       } else {
         throw new Error('Cannot verify email handshake: Provide either a Resend API Key or full SMTP Host, Username, and Password.');
       }

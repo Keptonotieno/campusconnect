@@ -13,7 +13,14 @@ import {
 } from '../src/types';
 import { sqliteStorage } from './sqlite';
 import { findUniversityBySlug, VERIFIED_UNIVERSITIES } from '../src/data/universities';
-import { escapeHtml, sanitizeHexColor, validateSafeHttpUrl } from './security';
+import {
+  escapeHtml,
+  sanitizeHexColor,
+  validateSafeHttpUrl,
+  validateSafeSmtpHost,
+  stripEmailHeaderCrlf,
+  redactSensitiveEmailVariables
+} from './security';
 
 // -----------------------------------------------------------------------------
 // 1. DEFAULT UNIVERSITY EMAIL TEMPLATES (9 EVENT TYPES)
@@ -694,12 +701,26 @@ export async function verifySmtpConnection(centralConfigOverride?: CentralEmailC
     };
   }
 
-  const startedAt = Date.now();
-  try {
-    const transporter = nodemailer.createTransport({
+  const hostCheck = validateSafeSmtpHost(host, port);
+  if (!hostCheck.valid || !hostCheck.host || !hostCheck.port) {
+    return {
+      configured: true,
+      status: 'FAILED',
       host,
       port,
       secure,
+      tlsEnabled: Boolean(cfg.tlsEnabled),
+      message: hostCheck.reason || 'Invalid or disallowed SMTP host.',
+      error: hostCheck.reason || 'Invalid SMTP host'
+    };
+  }
+
+  const startedAt = Date.now();
+  try {
+    const transporter = nodemailer.createTransport({
+      host: hostCheck.host,
+      port: hostCheck.port,
+      secure: hostCheck.port === 465,
       auth: { user, pass },
       connectionTimeout: 6000,
       greetingTimeout: 6000,
@@ -707,14 +728,14 @@ export async function verifySmtpConnection(centralConfigOverride?: CentralEmailC
     });
     await transporter.verify();
     const latencyMs = Date.now() - startedAt;
-    const message = `SMTP TLS handshake verified with ${host}:${port} (${latencyMs}ms).`;
+    const message = `SMTP TLS handshake verified with ${hostCheck.host}:${hostCheck.port} (${latencyMs}ms).`;
     console.info('[EmailDiagnostics][SMTP]', message);
     return {
       configured: true,
       status: 'CONNECTED',
-      host,
-      port,
-      secure,
+      host: hostCheck.host,
+      port: hostCheck.port,
+      secure: hostCheck.port === 465,
       tlsEnabled: Boolean(cfg.tlsEnabled),
       latencyMs,
       message
@@ -723,16 +744,16 @@ export async function verifySmtpConnection(centralConfigOverride?: CentralEmailC
     const latencyMs = Date.now() - startedAt;
     const errMsg = err?.message || String(err);
     const errCode = err?.code ? String(err.code) : undefined;
-    console.error(`[EmailDiagnostics][SMTP] Connection failed to ${host}:${port}:`, errMsg);
+    console.error(`[EmailDiagnostics][SMTP] Connection failed to ${hostCheck.host}:${hostCheck.port}:`, errMsg);
     return {
       configured: true,
       status: 'FAILED',
-      host,
-      port,
-      secure,
+      host: hostCheck.host,
+      port: hostCheck.port,
+      secure: hostCheck.port === 465,
       tlsEnabled: Boolean(cfg.tlsEnabled),
       latencyMs,
-      message: `SMTP connection failed (${host}:${port}): ${errMsg}`,
+      message: `SMTP connection failed (${hostCheck.host}:${hostCheck.port}): ${errMsg}`,
       error: errMsg,
       errorCode: errCode
     };
@@ -767,9 +788,10 @@ export interface SendUniversityEmailParams {
 export async function sendUniversityEmail(params: SendUniversityEmailParams): Promise<DetailedEmailLog> {
   const centralConfig = sqliteStorage.getCentralEmailConfig();
 
-  if (!params.recipient || !String(params.recipient).includes('@')) {
+  const cleanRecipient = stripEmailHeaderCrlf(params.recipient);
+  if (!cleanRecipient || !/^[^\s@<>()[\],;:\\"]+@[^\s@<>()[\],;:\\"]+\.[^\s@<>()[\],;:\\"]{2,}$/.test(cleanRecipient)) {
     throw new EmailDeliveryError(
-      `Invalid recipient email address: "${params.recipient || ''}".`,
+      `Invalid recipient email address: "${cleanRecipient}".`,
       { code: 'INVALID_RECIPIENT', provider: centralConfig.provider }
     );
   }
@@ -777,11 +799,11 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
   // 1. Check if sending is globally enabled
   if (!centralConfig.sendingEnabled) {
     const disabledMsg = 'Sending is disabled globally in Central Email Configuration.';
-    console.error(`[EmailEngine] ${disabledMsg} Target: ${params.recipient}`);
+    console.error(`[EmailEngine] ${disabledMsg} Target: ${cleanRecipient}`);
     const log: DetailedEmailLog = {
       id: 'eml_' + crypto.randomBytes(6).toString('hex'),
       universityId: params.universityId,
-      recipient: params.recipient,
+      recipient: cleanRecipient,
       subject: `[DISABLED] ${params.eventType}`,
       template: params.eventType,
       status: 'FAILED',
@@ -916,13 +938,17 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
   };
   mergedVariables.university_instagram = String(mergedVariables.university_instagram || uniInstagram).replace(/^@+/, '');
 
-  const finalSubject = interpolateVariables(tpl.subject, mergedVariables);
+  const finalSubject = stripEmailHeaderCrlf(interpolateVariables(tpl.subject, mergedVariables));
   const finalPreheader = interpolateVariables(tpl.preheader || '', mergedVariables);
   const finalHeadline = interpolateVariables(tpl.headline || '', mergedVariables);
   const finalMarkdown = interpolateVariables(tpl.bodyMarkdown, mergedVariables);
   const finalButtonText = interpolateVariables(tpl.buttonText || '', mergedVariables);
   const finalButtonLink = interpolateVariables(tpl.buttonLink || '', mergedVariables);
   const finalFooter = interpolateVariables(tpl.footerText || '', mergedVariables);
+
+  const safeSenderName = stripEmailHeaderCrlf(identity.senderName).replace(/"/g, '');
+  const safeSenderEmail = stripEmailHeaderCrlf(identity.senderEmail);
+  const safeReplyTo = stripEmailHeaderCrlf(identity.replyTo || centralConfig.replyTo || safeSenderEmail);
 
   const rawSignature = interpolateVariables(
     identity.signature || `Warm regards,\n\n**The ${identity.universityName} Student Media Team**`,
@@ -952,11 +978,11 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
   const metadataPayload: Record<string, any> = {
     eventType: params.eventType,
     universityId: identity.universityId,
-    senderEmail: identity.senderEmail,
-    senderName: identity.senderName,
+    senderEmail: safeSenderEmail,
+    senderName: safeSenderName,
     attemptNumber: params.attemptNumber || 1,
     ...(params.retryOfLogId ? { retryOfLogId: params.retryOfLogId } : {}),
-    variables: mergedVariables
+    variables: redactSensitiveEmailVariables(mergedVariables)
   };
 
   const resendApiKey = resolveResendApiKey(centralConfig);
@@ -976,10 +1002,18 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
 
   const trySmtpDelivery = async (): Promise<{ ok: boolean; messageId?: string; error?: string; errorCode?: string }> => {
     try {
+      const smtpHostCheck = validateSafeSmtpHost(centralConfig.smtpHost, centralConfig.smtpPort || 587);
+      if (!smtpHostCheck.valid || !smtpHostCheck.host || !smtpHostCheck.port) {
+        return {
+          ok: false,
+          error: smtpHostCheck.reason || 'Disallowed SMTP host configuration.',
+          errorCode: 'INVALID_SMTP_HOST'
+        };
+      }
       const transporter = nodemailer.createTransport({
-        host: centralConfig.smtpHost,
-        port: centralConfig.smtpPort || 587,
-        secure: centralConfig.smtpPort === 465,
+        host: smtpHostCheck.host,
+        port: smtpHostCheck.port,
+        secure: smtpHostCheck.port === 465,
         auth: {
           user: centralConfig.smtpUser,
           pass: centralConfig.smtpPass
@@ -993,9 +1027,9 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
       });
 
       const info = await transporter.sendMail({
-        from: `"${identity.senderName}" <${identity.senderEmail}>`,
-        to: params.recipient,
-        replyTo: identity.replyTo || centralConfig.replyTo || identity.senderEmail,
+        from: `"${safeSenderName}" <${safeSenderEmail}>`,
+        to: cleanRecipient,
+        replyTo: safeReplyTo,
         subject: finalSubject,
         html: renderedHtml,
         text: plainText
@@ -1023,7 +1057,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     try {
       const cachedMode = getCachedResendStatus(resendApiKey)?.mode;
       const domainStatus = await getResendDomainStatus(resendApiKey, cachedMode !== 'PRODUCTION');
-      const identityParts = identity.senderEmail.split('@');
+      const identityParts = safeSenderEmail.split('@');
       const identityLocal = (identityParts[0] || uniSlug || 'notifications').replace(/[^a-z0-9._+-]/gi, '');
       const identityDomain = (identityParts[1] || '').toLowerCase();
       const centralEmailParts = (centralConfig.senderEmail || '').split('@');
@@ -1035,8 +1069,8 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
         '';
 
       let selectedFromEmail = 'onboarding@resend.dev';
-      if (identity.senderEmail.includes('@') && domainStatus.verifiedDomains.includes(identityDomain)) {
-        selectedFromEmail = identity.senderEmail;
+      if (safeSenderEmail.includes('@') && domainStatus.verifiedDomains.includes(identityDomain)) {
+        selectedFromEmail = safeSenderEmail;
       } else if (preferredVerifiedDomain) {
         if (identity.universityId === 'general' && centralConfig.senderEmail.includes('@') && domainStatus.verifiedDomains.includes(centralEmailDomain)) {
           selectedFromEmail = centralConfig.senderEmail;
@@ -1045,15 +1079,15 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
         }
       }
 
-      const verifiedSender = `"${identity.senderName}" <${selectedFromEmail}>`;
+      const verifiedSender = `"${safeSenderName}" <${selectedFromEmail}>`;
       const isVerifiedCustomDomainSend = selectedFromEmail !== 'onboarding@resend.dev' && domainStatus.verifiedDomains.length > 0;
       metadataPayload.actualFromAddress = verifiedSender;
       metadataPayload.verifiedDomainUsed = isVerifiedCustomDomainSend;
 
       const resendPayload = {
         from: verifiedSender,
-        to: [params.recipient],
-        reply_to: identity.replyTo || centralConfig.replyTo || identity.senderEmail,
+        to: [cleanRecipient],
+        reply_to: safeReplyTo,
         subject: finalSubject,
         html: renderedHtml,
         text: plainText
@@ -1292,12 +1326,12 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     failureCode = 'MISSING_CREDENTIALS';
   }
 
-  // 8. Log delivery in SQLite
+  // 8. Log delivery in SQLite (sensitive codes/tokens stripped from persisted metadata)
   const emailLog: DetailedEmailLog = {
     id: 'eml_' + crypto.randomBytes(6).toString('hex'),
     universityId: identity.universityId,
     universityName: uniName,
-    recipient: params.recipient,
+    recipient: cleanRecipient,
     subject: finalSubject,
     template: params.eventType,
     status: deliveryStatus,
@@ -1306,7 +1340,6 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     provider: activeProvider,
     errorMessage: deliveryError,
     idempotencyKey: params.idempotencyKey,
-    renderedHtml,
     metadata: metadataPayload
   };
 

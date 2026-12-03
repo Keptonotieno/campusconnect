@@ -19,6 +19,7 @@ import {
   AlertCircle
 } from 'lucide-react';
 import { InstagramPost, University } from '../../types';
+import { safeExternalHref } from '../../lib/urlSafety';
 
 function formatMetric(val: number | null | undefined, compact = false): string {
   if (typeof val !== 'number') return 'Unavailable';
@@ -809,11 +810,11 @@ export const DashboardPage: React.FC = () => {
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
-                    {post.igPermalink ? (
+                    {safeExternalHref(post.igPermalink) ? (
                       <a
-                        href={post.igPermalink}
+                        href={safeExternalHref(post.igPermalink)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="text-xs font-bold text-[#1D64EC] hover:underline inline-flex items-center gap-1"
                       >
                         <span>View on Instagram</span>

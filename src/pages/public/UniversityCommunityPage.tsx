@@ -40,6 +40,7 @@ import {
 import { Footer } from '../../components/layout/Footer';
 import { CampusEmblemBadge } from '../../components/common/CampusEmblemBadge';
 import { buildUniversityCommunityMeta, updateMetaTags } from '../../services/metaTagsService';
+import { safeExternalHref, sanitizeInstagramHandleClient } from '../../lib/urlSafety';
 
 interface UniversityCommunityPageProps {
   university: University;
@@ -2108,11 +2109,14 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
 
             {/* University Crest & Handle Pill */}
             <a
-              href={university.instagramProfileUrl}
+              href={
+                safeExternalHref(university.instagramProfileUrl) ||
+                `https://instagram.com/${sanitizeInstagramHandleClient(university.instagramHandle)}`
+              }
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="flex items-center gap-2 p-1 pr-2.5 rounded-full hover:bg-slate-50 transition-colors group"
-              title={`Visit @${university.instagramHandle.replace(/^@/, '')} on Instagram`}
+              title={`Visit @${sanitizeInstagramHandleClient(university.instagramHandle)} on Instagram`}
             >
               <CampusEmblemBadge university={university} size="sm" />
               <span className="text-xs font-semibold text-slate-700 group-hover:text-slate-950 font-mono truncate max-w-[130px] sm:max-w-[200px]">
@@ -2345,9 +2349,12 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                     {university.name}
                   </h2>
                   <a 
-                    href={university.instagramProfileUrl}
+                    href={
+                      safeExternalHref(university.instagramProfileUrl) ||
+                      `https://instagram.com/${sanitizeInstagramHandleClient(university.instagramHandle)}`
+                    }
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-xs font-semibold flex items-center gap-1 hover:underline font-mono"
                     style={{ color: primaryColor }}
                   >
@@ -2956,11 +2963,11 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                           <span>$6.00 Stripe Verified</span>
                         </div>
 
-                        {post.instagramPostUrl ? (
+                        {safeExternalHref(post.instagramPostUrl) ? (
                           <a
-                            href={post.instagramPostUrl}
+                            href={safeExternalHref(post.instagramPostUrl)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
                           >
                             <Instagram className="w-3.5 h-3.5 text-pink-500" />
@@ -3044,11 +3051,11 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                         <span className="text-[10px] text-slate-400 font-mono">
                           {new Date(post.submittedAt).toLocaleDateString()}
                         </span>
-                        {post.instagramPostUrl ? (
+                        {safeExternalHref(post.instagramPostUrl) ? (
                           <a
-                            href={post.instagramPostUrl}
+                            href={safeExternalHref(post.instagramPostUrl)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="font-bold text-blue-600 hover:text-blue-700 flex items-center gap-1"
                           >
                             <span>Instagram</span>
@@ -3102,11 +3109,11 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                       <span className="text-[10px] text-slate-400 font-mono">
                         {new Date(post.submittedAt).toLocaleDateString()}
                       </span>
-                      {post.instagramPostUrl && (
+                      {safeExternalHref(post.instagramPostUrl) && (
                         <a
-                          href={post.instagramPostUrl}
+                          href={safeExternalHref(post.instagramPostUrl)}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="font-bold text-blue-600 hover:underline flex items-center gap-1"
                         >
                           <span>Instagram</span>

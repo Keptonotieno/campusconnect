@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { University } from '../../types';
 import { createStripeCheckoutSession, verifyStripeCheckoutSession } from '../../lib/payment';
+import { safeExternalHref } from '../../lib/urlSafety';
 
 interface StoredDraft {
   id: string;
@@ -958,11 +959,11 @@ export const StudentDashboardPage: React.FC = () => {
                             <span>{payingSubmissionId === sub.id ? 'Redirecting...' : 'Complete $6.00 Payment'}</span>
                           </button>
                         )}
-                        {sub.instagramPostUrl && (
+                        {safeExternalHref(sub.instagramPostUrl) && (
                           <a
-                            href={sub.instagramPostUrl}
+                            href={safeExternalHref(sub.instagramPostUrl)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="px-3.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5"
                           >
                             <Instagram className="w-3.5 h-3.5 text-pink-600" />

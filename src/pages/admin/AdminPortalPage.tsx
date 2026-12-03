@@ -42,6 +42,7 @@ import {
   where 
 } from 'firebase/firestore';
 import { db, auth } from '../../lib/firebase';
+import { safeExternalHref, sanitizeInstagramHandleClient } from '../../lib/urlSafety';
 
 const toFirestoreUniversityPayload = (u: University) => ({
   id: u.id,
@@ -2539,19 +2540,22 @@ export const AdminPortalPage: React.FC = () => {
                       <div className={`text-xs mt-0.5 ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>{c.location}</div>
                       <div className="flex items-center gap-2 mt-1">
                         <a 
-                          href={c.instagramProfileUrl || `https://instagram.com/${(c.instagramHandle || '').replace('@', '')}`}
+                          href={
+                            safeExternalHref(c.instagramProfileUrl) ||
+                            `https://instagram.com/${sanitizeInstagramHandleClient(c.instagramHandle)}`
+                          }
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="text-xs text-blue-500 hover:text-blue-600 font-semibold flex items-center gap-1"
                         >
                           <Instagram className="w-3 h-3" />
                           <span>{c.instagramHandle}</span>
                         </a>
-                        {c.officialWebsiteUrl && (
+                        {safeExternalHref(c.officialWebsiteUrl) && (
                           <a 
-                            href={c.officialWebsiteUrl}
+                            href={safeExternalHref(c.officialWebsiteUrl)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className={`text-[10px] ${isDarkMode ? 'text-slate-400 hover:text-white' : 'text-slate-500 hover:text-slate-800'} flex items-center gap-0.5`}
                           >
                             <span>Official Web</span>
@@ -4103,16 +4107,18 @@ export const AdminPortalPage: React.FC = () => {
                             <span>Live on {sub.universityInstagramHandle}</span>
                           </span>
                         </div>
-                        <a
-                          href={sub.instagramPostUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className={`block text-center py-2 rounded-xl text-xs font-bold text-blue-500 hover:underline border transition-colors ${
-                            isDarkMode ? 'bg-slate-800/80 border-slate-700' : 'bg-slate-50 border-slate-200'
-                          }`}
-                        >
-                          View Official Instagram Post ↗
-                        </a>
+                        {safeExternalHref(sub.instagramPostUrl) && (
+                          <a
+                            href={safeExternalHref(sub.instagramPostUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={`block text-center py-2 rounded-xl text-xs font-bold text-blue-500 hover:underline border transition-colors ${
+                              isDarkMode ? 'bg-slate-800/80 border-slate-700' : 'bg-slate-50 border-slate-200'
+                            }`}
+                          >
+                            View Official Instagram Post ↗
+                          </a>
+                        )}
                       </div>
                     )}
                   </div>

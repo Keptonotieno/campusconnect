@@ -11,6 +11,7 @@ import {
   AlertCircle,
   Paperclip
 } from 'lucide-react';
+import { safeExternalHref } from '../../lib/urlSafety';
 
 function formatShortTime(iso?: string): string {
   if (!iso) return '—';
@@ -422,26 +423,28 @@ export const InboxPage: React.FC = () => {
                     >
                       {msg.attachments && msg.attachments.length > 0 && (
                         <div className="space-y-1.5">
-                          {msg.attachments.map((att, idx) => (
-                            att.type === 'image' ? (
+                          {msg.attachments.map((att, idx) => {
+                            const safeHref = safeExternalHref(att.url, { allowRelativeApiFiles: true });
+                            if (!safeHref) return null;
+                            return att.type === 'image' ? (
                               <img
                                 key={idx}
-                                src={att.url}
+                                src={safeHref}
                                 alt="Attachment"
                                 className="rounded-xl max-h-48 object-cover border border-black/10"
                               />
                             ) : (
                               <a
                                 key={idx}
-                                href={att.url}
+                                href={safeHref}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 className={`block underline text-[11px] font-mono ${isBusiness && !isFailed ? 'text-blue-100' : 'text-[#1D64EC]'}`}
                               >
                                 [{att.type.toUpperCase()} attachment]
                               </a>
-                            )
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
 

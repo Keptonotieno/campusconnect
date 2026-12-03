@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { University } from '../../types';
 import { CampusEmblemBadge } from '../../components/common/CampusEmblemBadge';
+import { safeExternalHref, sanitizeInstagramHandleClient } from '../../lib/urlSafety';
 
 export const CampusesDirectoryPage: React.FC = () => {
   const { universities, navigateTo, setEntryUniversityContext } = useApp();
@@ -220,9 +221,12 @@ export const CampusesDirectoryPage: React.FC = () => {
                         </span>
                       </div>
                       <a
-                        href={campus.instagramProfileUrl}
+                        href={
+                          safeExternalHref(campus.instagramProfileUrl) ||
+                          `https://instagram.com/${sanitizeInstagramHandleClient(campus.instagramHandle)}`
+                        }
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="text-[11px] text-slate-400 hover:text-blue-600 p-1 transition-colors"
                         title="View Instagram feed"
                       >

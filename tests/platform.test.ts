@@ -1251,4 +1251,230 @@ test('CampusConnect End-to-End Platform Audit Suite', async t => {
       else process.env.ADMIN_REQUIRE_MFA = prevMfa;
     }
   });
+
+  await t.test('13. Cybersecurity Hardening & PoC Verification', async () => {
+    const { safeExternalHref } = await import('../src/lib/urlSafety');
+    const { dbInstance } = await import('../server/db');
+    const secAdmin = new CookieClient(appBaseUrl);
+    const prevEmail = process.env.ADMIN_EMAIL;
+    const prevPass = process.env.ADMIN_PASSWORD;
+    const prevMfa = process.env.ADMIN_REQUIRE_MFA;
+    const prevAppUrl = process.env.APP_URL;
+    const prevStripeWebhook = process.env.STRIPE_WEBHOOK_SECRET;
+    const prevResendWebhook = process.env.RESEND_WEBHOOK_SECRET;
+
+    try {
+      delete process.env.ADMIN_REQUIRE_MFA;
+      process.env.ADMIN_EMAIL = 'campusconnect@gmail.com';
+      process.env.ADMIN_PASSWORD = 'keptonotieno@gmail.com';
+      const loginRes = await secAdmin.request('POST', '/api/auth/admin-login', {
+        email: 'campusconnect@gmail.com',
+        password: 'keptonotieno@gmail.com'
+      });
+      assert.equal(loginRes.status, 200);
+
+      // A. Host header & X-Forwarded-Host spoofing blocked in getBaseUrl
+      delete process.env.APP_URL;
+      const spoofXfh = await anon.request('GET', '/api/instagram/oauth/config', undefined, {
+        'X-Forwarded-Host': 'evil.attacker.test'
+      });
+      assert.equal(spoofXfh.status, 200);
+      assert.ok(!String(spoofXfh.json.callbackUrl || '').includes('evil.attacker.test'));
+      assert.ok(!String(spoofXfh.json.webhookUrl || '').includes('evil.attacker.test'));
+
+      process.env.APP_URL = 'https://portal.campusconnect.example';
+      const pinnedUrl = await anon.request('GET', '/api/instagram/oauth/config', undefined, {
+        Host: 'evil.attacker.test',
+        'X-Forwarded-Host': 'evil.attacker.test'
+      });
+      assert.equal(pinnedUrl.status, 200);
+      assert.equal(pinnedUrl.json.callbackUrl, 'https://portal.campusconnect.example/api/instagram/oauth/callback');
+      delete process.env.APP_URL;
+
+      // B. Verification OTP redaction in email logs & retry guard + per-account brute force invalidation
+      const victimEmail = `otp.victim.${Date.now()}@stanford.edu`;
+      dbInstance.registerUser({
+        name: 'OTP Victim',
+        email: victimEmail,
+        password: 'StrongPassword#2026',
+        universitySlug: 'stanford'
+      });
+
+      const sendOtpRes = await anon.request('POST', '/api/auth/send-verification', {
+        email: victimEmail,
+        universityId: 'stanford'
+      });
+      assert.equal(sendOtpRes.status, 200);
+      const createdLogId = sendOtpRes.json.logId;
+      assert.ok(createdLogId);
+
+      const adminEmailLogsRes = await secAdmin.request('GET', '/api/admin/email');
+      assert.equal(adminEmailLogsRes.status, 200);
+      const storedLog = (adminEmailLogsRes.json.logs || []).find((l: any) => l.id === createdLogId);
+      assert.ok(storedLog);
+      assert.equal(storedLog.renderedHtml, undefined);
+      assert.equal(storedLog.metadata?.variables?.verification_code, '[REDACTED]');
+      assert.ok(String(storedLog.metadata?.variables?.continuation_link || '').includes('code=[REDACTED]'));
+
+      // Retrying a redacted ACCOUNT_VERIFICATION log must be blocked rather than emailing "[REDACTED]"
+      const retryBlocked = await secAdmin.request('POST', `/api/admin/email/logs/${createdLogId}/retry`, {});
+      assert.equal(retryBlocked.status, 400);
+      assert.equal(retryBlocked.json.error, 'RedactedCredentials');
+
+      // Issue known active code directly and test 5 failed guesses -> 6th locked & invalidates active code
+      const knownCode = dbInstance.issueVerificationCode(victimEmail);
+      dbInstance.resetRateLimit(`verif_check_acct:${victimEmail}`);
+      for (let i = 0; i < 5; i++) {
+        const guess = await anon.request('POST', '/api/auth/verify-email', {
+          email: victimEmail,
+          code: `00000${i}`
+        });
+        assert.equal(guess.status, 400);
+      }
+      const lockedGuess = await anon.request('POST', '/api/auth/verify-email', {
+        email: victimEmail,
+        code: knownCode
+      });
+      assert.equal(lockedGuess.status, 429);
+      // Even bypassing rate limit, the underlying code in auth_tokens was invalidated
+      const directAfterLock = dbInstance.verifyStudentEmailCode(victimEmail, knownCode);
+      assert.equal(directAfterLock.verified, false);
+
+      // C. SMTP SSRF & CRLF injection rejected
+      for (const badHost of ['127.0.0.1', '169.254.169.254', 'localhost', '10.0.0.4']) {
+        const ssrfRes = await secAdmin.request('POST', '/api/admin/email/config', {
+          provider: 'SMTP',
+          smtpHost: badHost,
+          smtpPort: 587
+        });
+        assert.equal(ssrfRes.status, 400, `Expected SSRF block for ${badHost}`);
+      }
+
+      const crlfRes = await secAdmin.request('POST', '/api/admin/email/identities/stanford', {
+        senderName: 'Stanford Admin',
+        senderEmail: 'alerts@stanford.edu\r\nBcc: attacker@evil.test'
+      });
+      assert.equal(crlfRes.status, 400);
+
+      // D. Fail-closed webhook rawBody check (non-JSON payload without req.rawBody rejected with 400)
+      process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_rawbody_guard';
+      process.env.RESEND_WEBHOOK_SECRET = 'whsec_dGVzdHJhd2JvZHk=';
+      const formBody = 'id=evt_forged_1&type=checkout.session.completed';
+      const ts = Math.floor(Date.now() / 1000);
+      const forgedJsonBodySig = crypto
+        .createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET)
+        .update(`${ts}.${JSON.stringify({ id: 'evt_forged_1', type: 'checkout.session.completed' })}`)
+        .digest('hex');
+
+      const rawStripeRes = await fetch(`${appBaseUrl}/api/payments/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Stripe-Signature': `t=${ts},v1=${forgedJsonBodySig}`
+        },
+        body: formBody
+      });
+      assert.equal(rawStripeRes.status, 400);
+
+      const rawEmailWebhookRes = await fetch(`${appBaseUrl}/api/webhooks/resend`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'x-webhook-secret': process.env.RESEND_WEBHOOK_SECRET
+        },
+        body: 'type=email.delivered'
+      });
+      assert.equal(rawEmailWebhookRes.status, 400);
+
+      // E. Meta DM attachment SSRF/XSS filtering + Instagram handle sanitization + campus mass assignment
+      const seededAcc = sqliteStorage.upsertInstagramAccount({
+        id: `acc_sec_dm_${Date.now()}`,
+        ownerUid: 'admin',
+        businessId: 'biz_sec_test',
+        igUserId: '178414999999',
+        pageId: 'fb_page_sec',
+        username: 'sec_campus_ig',
+        displayName: 'Sec Campus',
+        profilePictureUrl: 'https://cdn.example.com/p.jpg',
+        accountType: 'BUSINESS',
+        followersCount: 100,
+        followingCount: 10,
+        mediaCount: 5,
+        reach28d: null,
+        impressions28d: null,
+        interactions28d: null,
+        status: 'CONNECTED',
+        authMode: 'META_OAUTH',
+        connectedAt: new Date().toISOString(),
+        tokenExpiresAt: new Date(Date.now() + 86400000).toISOString(),
+        permissions: ['instagram_manage_messages']
+      }, 'EAAG_SEC_TEST');
+
+      const webhookBody = JSON.stringify({
+        object: 'instagram',
+        entry: [{
+          id: seededAcc.igUserId,
+          messaging: [{
+            sender: { id: 'cust_ssrf_1' },
+            recipient: { id: seededAcc.igUserId },
+            timestamp: Date.now(),
+            message: {
+              mid: `mid_ssrf_${Date.now()}`,
+              text: 'Check these attachments',
+              attachments: [
+                { type: 'image', payload: { url: 'javascript:alert(1)' } },
+                { type: 'image', payload: { url: 'http://169.254.169.254/latest/meta-data/' } },
+                { type: 'image', payload: { url: 'https://cdn.example.com/safe.jpg' } }
+              ]
+            }
+          }]
+        }]
+      });
+      const metaSig = 'sha256=' + crypto.createHmac('sha256', process.env.META_APP_SECRET!).update(webhookBody).digest('hex');
+      const whRes = await anon.request('POST', '/api/webhooks/meta', webhookBody, { 'x-hub-signature-256': metaSig });
+      assert.equal(whRes.status, 200);
+
+      const convs = sqliteStorage.getInstagramConversations({ accountId: seededAcc.id });
+      const secConv = convs.find((c) => c.recipientIgId === 'cust_ssrf_1');
+      assert.ok(secConv);
+      const storedAtts = secConv.messages[secConv.messages.length - 1].attachments || [];
+      assert.equal(storedAtts.length, 1);
+      assert.equal(storedAtts[0].url, 'https://cdn.example.com/safe.jpg');
+
+      const createdCampus = dbInstance.createCampus({
+        name: 'Security Test University',
+        slug: `sectest-${Date.now()}`,
+        instagramHandle: '@sec/../../inject?bad=1'
+      }, 'campusconnect@gmail.com');
+      assert.ok(!createdCampus.instagramHandle.includes('/'));
+      assert.ok(!createdCampus.instagramHandle.includes('?'));
+      assert.ok(!createdCampus.instagramHandle.includes('..'));
+      assert.equal(createdCampus.instagramProfileUrl, 'https://instagram.com/sec.injectbad1');
+      assert.throws(() => {
+        dbInstance.updateCampus(createdCampus.id, { instagramProfileUrl: 'javascript:alert(1)' }, 'campusconnect@gmail.com');
+      });
+
+      // F. Frontend URL safety utility
+      assert.equal(safeExternalHref('javascript:alert(document.cookie)'), undefined);
+      assert.equal(safeExternalHref('data:text/html,<script>alert(1)</script>'), undefined);
+      assert.equal(safeExternalHref('//evil.attacker.test/phish'), undefined);
+      assert.equal(safeExternalHref('https://instagram.com/harvard'), 'https://instagram.com/harvard');
+      assert.equal(safeExternalHref('/api/files/img_12345678', { allowRelativeApiFiles: true }), '/api/files/img_12345678');
+      assert.equal(safeExternalHref('/api/files/../../etc/passwd', { allowRelativeApiFiles: true }), undefined);
+    } finally {
+      if (prevEmail === undefined) delete process.env.ADMIN_EMAIL;
+      else process.env.ADMIN_EMAIL = prevEmail;
+      if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+      else process.env.ADMIN_PASSWORD = prevPass;
+      if (prevMfa === undefined) delete process.env.ADMIN_REQUIRE_MFA;
+      else process.env.ADMIN_REQUIRE_MFA = prevMfa;
+      if (prevAppUrl === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevAppUrl;
+      if (prevStripeWebhook === undefined) delete process.env.STRIPE_WEBHOOK_SECRET;
+      else process.env.STRIPE_WEBHOOK_SECRET = prevStripeWebhook;
+      if (prevResendWebhook === undefined) delete process.env.RESEND_WEBHOOK_SECRET;
+      else process.env.RESEND_WEBHOOK_SECRET = prevResendWebhook;
+    }
+  });
 });
+

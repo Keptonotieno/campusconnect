@@ -39,7 +39,9 @@ import {
   verifyPasswordConstantTime,
   validateSafeHttpUrl,
   sha256Hex,
-  escapeHtml
+  escapeHtml,
+  sanitizeInstagramHandle,
+  isTrustedProxyIp
 } from './server/security';
 
 const isProduction = process.env.NODE_ENV === 'production';
@@ -222,8 +224,8 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     }
   } else if (req.cookies?.admin_session_token || req.cookies?.cc_user_session) {
     // Cookie-authenticated mutation without Origin or Referer
-    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (secFetchSite === 'cross-site') {
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && secFetchSite !== 'none') {
       return res.status(403).json({
         error: 'CsrfBlocked',
         message: 'Cross-site cookie mutation rejected.'
@@ -389,13 +391,24 @@ export function requireUserOrAdminAuth(req: AuthenticatedUserRequest, res: Respo
 const getBaseUrl = (req: Request): string => {
   const configured = (process.env.APP_URL || '').trim();
   if (configured && configured.startsWith('http')) {
-    return configured.replace(/\/+$/, '');
+    try {
+      const parsed = new URL(configured);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !parsed.username && !parsed.password && parsed.hostname) {
+        return `${parsed.protocol}//${parsed.host}`;
+      }
+    } catch {
+      // Ignore malformed APP_URL and fall back cleanly
+    }
   }
-  const host = (req.headers['x-forwarded-host'] as string || req.get('host') || '').split(',')[0].trim();
-  if (host) {
-    const rawProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : (req.protocol || 'http');
-    return `${proto}://${host}`;
+
+  const remoteRaw = (req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '').trim();
+  const allowForwarded = process.env.TRUST_FORWARDED_HOST === 'true' && isTrustedProxyIp(remoteRaw);
+  const rawXfh = allowForwarded ? String(req.headers['x-forwarded-host'] || '') : '';
+  const rawHost = (rawXfh || req.get('host') || '').split(',')[0].trim();
+  if (rawHost && /^[a-zA-Z0-9.-]{1,253}(?::\d{1,5})?$/.test(rawHost)) {
+    const rawProto = (isTrustedProxyIp(remoteRaw) ? String(req.headers['x-forwarded-proto'] || '') : '').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : (req.secure ? 'https' : (req.protocol || 'http'));
+    return `${proto}://${rawHost}`;
   }
   return 'https://campusconnect.app';
 };
@@ -728,13 +741,22 @@ app.post('/api/auth/reset-password', (req: Request, res: Response) => {
     if (!email || !token || !newPassword) {
       return res.status(400).json({ error: 'BadRequest', message: 'Email, recovery token, and new password are required.' });
     }
-    const result = dbInstance.resetUserPasswordWithToken(String(email), String(token), String(newPassword));
+    const cleanEmail = String(email).trim().toLowerCase();
+    const acctLimit = dbInstance.consumeRateLimit(`pwd_reset_acct:${cleanEmail}`, 6, 15 * 60 * 1000, 15 * 60 * 1000);
+    if (!acctLimit.allowed) {
+      return res.status(429).json({
+        error: 'TooManyRequests',
+        message: 'Too many password reset attempts for this account. Please request a fresh recovery link.'
+      });
+    }
+    const result = dbInstance.resetUserPasswordWithToken(cleanEmail, String(token), String(newPassword));
     if (!result.success) {
       return res.status(400).json({
         error: 'ResetInvalid',
         message: result.message || 'Reset link is invalid or has expired.'
       });
     }
+    dbInstance.resetRateLimit(`pwd_reset_acct:${cleanEmail}`);
     res.clearCookie('cc_user_session', getCookieSecurityFlags(req));
     return res.json({ success: true, message: 'Your password has been updated. All previous sessions were signed out.' });
   } catch {
@@ -759,6 +781,14 @@ app.post('/api/auth/send-verification', async (req: AuthenticatedUserRequest, re
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    const acctSendLimit = dbInstance.consumeRateLimit(`verif_send_acct:${cleanEmail}`, 5, 15 * 60 * 1000, 15 * 60 * 1000);
+    if (!acctSendLimit.allowed) {
+      return res.status(429).json({
+        error: 'TooManyRequests',
+        message: 'Too many verification code requests for this email. Please wait before trying again.'
+      });
+    }
+
     const matchedUser = dbInstance.getRegisteredUsers().find((u) => u.email?.toLowerCase() === cleanEmail);
     if (!matchedUser) {
       return res.json({
@@ -768,6 +798,7 @@ app.post('/api/auth/send-verification', async (req: AuthenticatedUserRequest, re
     }
 
     const code = dbInstance.issueVerificationCode(cleanEmail);
+    dbInstance.resetRateLimit(`verif_check_acct:${cleanEmail}`);
     const targetUni = universityId || matchedUser.universityId || matchedUser.universitySlug || 'general';
     const baseUrl = getBaseUrl(req);
 
@@ -852,11 +883,32 @@ app.post('/api/auth/verify-email', (req: Request, res: Response) => {
     if (!email || !code) {
       return res.status(400).json({ error: 'BadRequest', message: 'Email address and verification code are required.' });
     }
-    const result = dbInstance.verifyStudentEmailCode(String(email), String(code));
+    const cleanEmail = String(email).trim().toLowerCase();
+    const acctLimit = dbInstance.consumeRateLimit(`verif_check_acct:${cleanEmail}`, 5, 15 * 60 * 1000, 15 * 60 * 1000);
+    if (!acctLimit.allowed) {
+      dbInstance.invalidateVerificationCodes(cleanEmail);
+      dbInstance.logSecurityEvent(
+        'HIGH',
+        'VERIFICATION_BRUTEFORCE_LOCKED',
+        `Invalidated active email verification code after repeated failed guesses for ${cleanEmail}`,
+        cleanEmail,
+        clientIp
+      );
+      return res.status(429).json({
+        error: 'TooManyRequests',
+        message: 'Too many failed verification attempts. The verification code has been invalidated; please request a new code.'
+      });
+    }
+    const result = dbInstance.verifyStudentEmailCode(cleanEmail, String(code));
     if (!result.verified) {
+      if (acctLimit.remaining <= 0) {
+        dbInstance.invalidateVerificationCodes(cleanEmail);
+      }
       return res.status(400).json({ error: 'InvalidCode', message: 'Verification code is invalid or expired. Please request a new code.' });
     }
-    return res.json({ success: true, verified: true, user: result.user, message: `Email ${email} verified successfully.` });
+    dbInstance.resetRateLimit(`verif_check_acct:${cleanEmail}`);
+    dbInstance.resetRateLimit(`verif_check:${clientIp}`);
+    return res.json({ success: true, verified: true, user: result.user, message: `Email ${cleanEmail} verified successfully.` });
   } catch {
     return res.status(500).json({ error: 'VerifyFailed', message: 'Could not verify email.' });
   }
@@ -2022,7 +2074,17 @@ app.get('/api/admin/email/config', requireAdminAuth, async (req: AuthenticatedAd
 
 app.post('/api/admin/email/config', requireAdminAuth, async (req: AuthenticatedAdminRequest, res: Response) => {
   try {
-    const updates = { ...req.body };
+    const body = req.body || {};
+    const updates: Record<string, any> = {};
+    for (const key of [
+      'provider', 'senderEmail', 'senderName', 'replyTo', 'senderDomain',
+      'smtpHost', 'smtpPort', 'smtpUser', 'smtpPass', 'apiKey',
+      'tlsEnabled', 'sendingEnabled', 'dailyLimit'
+    ] as const) {
+      if (body[key] !== undefined) {
+        updates[key] = body[key];
+      }
+    }
     const existing = dbInstance.getCentralEmailConfig();
     if (updates.smtpPass === '••••••••••••') updates.smtpPass = existing.smtpPass;
     if (updates.apiKey === '••••••••••••') updates.apiKey = existing.apiKey;
@@ -2065,7 +2127,8 @@ app.get('/api/admin/email/identities/:uniId', requireAdminAuth, (req: Authentica
 
 app.post('/api/admin/email/identities/:uniId', requireAdminAuth, (req: AuthenticatedAdminRequest, res: Response) => {
   try {
-    const { senderEmail, senderName } = req.body || {};
+    const body = req.body || {};
+    const { senderEmail, senderName } = body;
     if (!senderName || !String(senderName).trim()) {
       return res.status(400).json({ error: 'InvalidIdentity', message: 'Sender display name is required.' });
     }
@@ -2074,10 +2137,17 @@ app.post('/api/admin/email/identities/:uniId', requireAdminAuth, (req: Authentic
     }
 
     const saved = dbInstance.saveUniversityEmailIdentity({
-      ...req.body,
+      universityId: req.params.uniId,
+      universitySlug: typeof body.universitySlug === 'string' ? body.universitySlug : req.params.uniId,
+      universityName: typeof body.universityName === 'string' ? body.universityName : req.params.uniId,
       senderName: String(senderName).trim(),
       senderEmail: String(senderEmail).trim().toLowerCase(),
-      universityId: req.params.uniId
+      replyTo: typeof body.replyTo === 'string' ? body.replyTo : undefined,
+      logoUrl: typeof body.logoUrl === 'string' ? body.logoUrl : undefined,
+      primaryColor: typeof body.primaryColor === 'string' ? body.primaryColor : undefined,
+      secondaryColor: typeof body.secondaryColor === 'string' ? body.secondaryColor : undefined,
+      signature: typeof body.signature === 'string' ? body.signature : undefined,
+      isEnabled: body.isEnabled !== undefined ? Boolean(body.isEnabled) : true
     });
 
     dbInstance.logAudit({
@@ -2102,9 +2172,19 @@ app.get('/api/admin/email/templates/:uniId', requireAdminAuth, (req: Authenticat
 
 app.post('/api/admin/email/templates/:uniId', requireAdminAuth, (req: AuthenticatedAdminRequest, res: Response) => {
   try {
+    const body = req.body || {};
     const saved = dbInstance.saveUniversityEmailTemplate({
-      ...req.body,
-      universityId: req.params.uniId
+      id: typeof body.id === 'string' ? body.id : `${req.params.uniId}_${body.eventType}`,
+      universityId: req.params.uniId,
+      eventType: body.eventType,
+      subject: String(body.subject || ''),
+      preheader: typeof body.preheader === 'string' ? body.preheader : undefined,
+      headline: typeof body.headline === 'string' ? body.headline : undefined,
+      bodyMarkdown: String(body.bodyMarkdown || ''),
+      buttonText: typeof body.buttonText === 'string' ? body.buttonText : undefined,
+      buttonLink: typeof body.buttonLink === 'string' ? body.buttonLink : undefined,
+      footerText: typeof body.footerText === 'string' ? body.footerText : undefined,
+      isCustom: body.isCustom !== undefined ? Boolean(body.isCustom) : true
     });
 
     dbInstance.logAudit({
@@ -2303,6 +2383,15 @@ app.post('/api/admin/email/logs/:id/retry', requireAdminAuth, async (req: Authen
     const savedVars = (original.metadata?.variables && typeof original.metadata.variables === 'object')
       ? original.metadata.variables
       : {};
+    if (
+      (original.template === 'ACCOUNT_VERIFICATION' || original.template === 'PASSWORD_RESET') &&
+      Object.values(savedVars).some((v) => typeof v === 'string' && v.includes('[REDACTED]'))
+    ) {
+      return res.status(400).json({
+        error: 'RedactedCredentials',
+        message: 'Sensitive verification or password-reset tokens are redacted from historical logs for security. Ask the student to request a fresh code or link.'
+      });
+    }
 
     const retryLog = await dbInstance.sendUniversityEmail({
       universityId: original.universityId || original.metadata?.universityId || 'general',
@@ -2483,7 +2572,7 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, async
       });
     }
 
-    const cleanHandle = (targetInstagramHandle || existing.universityInstagramHandle || 'campusconnect').replace(/^@/, '');
+    const cleanHandle = sanitizeInstagramHandle(targetInstagramHandle || existing.universityInstagramHandle || 'campusconnect');
     let postUrl = typeof customPostUrl === 'string' ? customPostUrl.trim() : '';
 
     if (!postUrl) {
@@ -3471,7 +3560,13 @@ app.post('/api/payments/webhook', (req: any, res: Response) => {
     }
 
     const sigHeader = req.headers['stripe-signature'] as string | undefined;
-    const rawBody: Buffer = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+    if (!Buffer.isBuffer(req.rawBody)) {
+      return res.status(400).json({
+        error: 'MissingRawBody',
+        message: 'Missing raw request payload for Stripe signature verification.'
+      });
+    }
+    const rawBody: Buffer = req.rawBody;
 
     if (!verifyStripeWebhookSignature(rawBody, sigHeader, webhookSecret, 300)) {
       dbInstance.logSecurityEvent(
@@ -3602,7 +3697,13 @@ const handleEmailWebhook = (req: any, res: Response) => {
     const svixTimestamp = req.headers['svix-timestamp'] as string | undefined;
     const svixSig = req.headers['svix-signature'] as string | undefined;
     const headerSecret = req.headers['x-webhook-secret'] as string | undefined;
-    const rawBodyStr: string = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+    if (!Buffer.isBuffer(req.rawBody)) {
+      return res.status(400).json({
+        error: 'MissingRawBody',
+        message: 'Missing raw request payload for email webhook signature verification.'
+      });
+    }
+    const rawBodyStr: string = req.rawBody.toString('utf8');
 
     let signatureVerified = false;
     if (headerSecret && timingSafeEqualStr(headerSecret.trim(), webhookSecret)) {
@@ -3759,15 +3860,17 @@ function injectCommunityMetaHtml(rawHtml: string, req: Request): string {
     ? `${campus.description.trim()} Share your campus intro and get featured on ${handle}.`
     : `Official ${campus.name} ${classYear} student community on CampusConnect. Get featured on ${handle}.`;
 
-  // Strictly validate forwarded host/proto to prevent Host Header / Scheme Injection
+  // Strictly validate host/proto to prevent Host Header / Scheme Injection
   const configuredOrigin = process.env.APP_URL ? process.env.APP_URL.trim().replace(/\/$/, '') : '';
   let baseOrigin = '';
   if (configuredOrigin && /^https?:\/\/[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(configuredOrigin)) {
     baseOrigin = configuredOrigin;
   } else {
-    const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').split(',')[0].trim();
+    const remoteRaw = (req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '').trim();
+    const allowForwarded = process.env.TRUST_FORWARDED_HOST === 'true' && isTrustedProxyIp(remoteRaw);
+    const rawHost = String((allowForwarded ? req.headers['x-forwarded-host'] : '') || req.get('host') || 'localhost:3000').split(',')[0].trim();
     const safeHost = /^[a-zA-Z0-9.-]{1,253}(?::\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost:3000';
-    const rawProto = String(req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'http')).split(',')[0].trim().toLowerCase();
+    const rawProto = String((isTrustedProxyIp(remoteRaw) ? req.headers['x-forwarded-proto'] : '') || (req.secure ? 'https' : 'http')).split(',')[0].trim().toLowerCase();
     const safeProto = rawProto === 'https' || rawProto === 'http' ? rawProto : 'https';
     baseOrigin = `${safeProto}://${safeHost}`;
   }
@@ -3833,7 +3936,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { dotfiles: 'ignore', index: false }));
     app.get('*', (req: Request, res: Response) => {
       const indexPath = path.join(distPath, 'index.html');
       if (!fs.existsSync(indexPath)) {

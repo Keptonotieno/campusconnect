@@ -11,6 +11,7 @@ import {
   RefreshCw,
   ExternalLink
 } from 'lucide-react';
+import { safeExternalHref } from '../../lib/urlSafety';
 
 export const CommentsPage: React.FC = () => {
   const {
@@ -327,11 +328,11 @@ export const CommentsPage: React.FC = () => {
                         <span className="text-[10px] text-slate-400 font-mono">
                           {displayDate}
                         </span>
-                        {comment.postPermalink && (
+                        {safeExternalHref(comment.postPermalink) && (
                           <a
-                            href={comment.postPermalink}
+                            href={safeExternalHref(comment.postPermalink)}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#1D64EC] hover:underline"
                           >
                             <span>View Post</span>

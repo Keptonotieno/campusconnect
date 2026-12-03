@@ -101,7 +101,13 @@ const DATA_DIR = process.env.CAMPUSCONNECT_DATA_DIR
   : path.resolve(process.cwd(), 'data');
 
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+} else {
+  try {
+    fs.chmodSync(DATA_DIR, 0o700);
+  } catch {
+    // Ignore if filesystem disallows chmod
+  }
 }
 
 const DB_PATH = path.join(DATA_DIR, 'campusconnect.db');
@@ -111,6 +117,11 @@ export class SQLiteStorage {
 
   constructor() {
     this.db = new Database(DB_PATH);
+    try {
+      fs.chmodSync(DB_PATH, 0o600);
+    } catch {
+      // Ignore if filesystem disallows chmod
+    }
     this.initPragmas();
     this.initTables();
     this.ensureSchemaMigrations();
@@ -218,7 +229,8 @@ export class SQLiteStorage {
       'sessions.json',
       'users.json',
       'integrations.json',
-      'email-config.json'
+      'email-config.json',
+      'email-logs.json'
     ];
     for (const file of sensitiveFiles) {
       const p = path.join(DATA_DIR, file);
@@ -1647,6 +1659,12 @@ export class SQLiteStorage {
     return true;
   }
 
+  public invalidateAuthTokens(email: string, type: 'EMAIL_VERIFY' | 'PASSWORD_RESET'): void {
+    const cleanEmail = (email || '').toLowerCase().trim();
+    if (!cleanEmail) return;
+    this.db.prepare('UPDATE auth_tokens SET used = 1 WHERE email = ? AND type = ? AND used = 0').run(cleanEmail, type);
+  }
+
   // --- INSTAGRAM ACCOUNTS (Encrypted OAuth tokens at rest, sanitized responses) ---
   private sanitizeInstagramAccount(acc: InstagramAccount): InstagramAccount {
     const copy: any = { ...acc };
@@ -1927,7 +1945,6 @@ export class SQLiteStorage {
       log.provider,
       JSON.stringify(log)
     );
-    this.backupToJson('email-logs.json', this.getAllEmailLogs());
     return log;
   }
 
@@ -1969,7 +1986,6 @@ export class SQLiteStorage {
         WHERE id = ?
       `).run(status, updatedJson, row.id);
 
-      this.backupToJson('email-logs.json', this.getAllEmailLogs());
       return parsed;
     } catch {
       return null;
@@ -3033,12 +3049,13 @@ export class SQLiteStorage {
       'users.json',
       'integrations.json',
       'email-config.json',
+      'email-logs.json',
       'audit-logs.json'
     ]);
     if (BLOCKED_BACKUP_FILES.has(filename)) return;
     try {
       const filePath = path.join(DATA_DIR, filename);
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
     } catch (err) {
       console.warn(`Dual-write backup to ${filename} failed:`, err);
     }

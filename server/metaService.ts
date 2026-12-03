@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { sqliteStorage } from './sqlite';
-import { sha256Hex, signFileAccessToken, timingSafeEqualStr } from './security';
+import { sha256Hex, signFileAccessToken, timingSafeEqualStr, validateSafeHttpUrl } from './security';
 import {
   InstagramAccount,
   InstagramPost,
@@ -1370,10 +1370,14 @@ export function processMetaWebhookPayload(payload: any): {
       const msgTimestamp = new Date(tsMs).toISOString();
       const atts = Array.isArray(msgEvent?.message?.attachments)
         ? msgEvent.message.attachments
-            .map((a: any) => ({
-              type: (a?.type === 'video' ? 'video' : a?.type === 'image' ? 'image' : 'file') as 'image' | 'video' | 'file',
-              url: String(a?.payload?.url || '')
-            }))
+            .map((a: any) => {
+              const rawUrl = String(a?.payload?.url || '').trim();
+              const urlCheck = rawUrl ? validateSafeHttpUrl(rawUrl, { allowHttp: true }) : { valid: false };
+              return {
+                type: (a?.type === 'video' ? 'video' : a?.type === 'image' ? 'image' : 'file') as 'image' | 'video' | 'file',
+                url: urlCheck.valid && urlCheck.normalized ? urlCheck.normalized : ''
+              };
+            })
             .filter((a: any) => a.url)
         : undefined;
 

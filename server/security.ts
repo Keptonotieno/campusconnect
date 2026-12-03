@@ -11,7 +11,13 @@ const UPLOADS_DIR = path.join(DATA_DIR, 'uploads_private');
 const MASTER_KEY_FILE = path.join(DATA_DIR, '.master.key');
 
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+} else {
+  try {
+    fs.chmodSync(DATA_DIR, 0o700);
+  } catch {
+    // Ignore on filesystems that disallow chmod
+  }
 }
 if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
@@ -411,6 +417,82 @@ export function escapeHtml(val: unknown): string {
 export function sanitizeHexColor(val: unknown, fallback = '#1D64EC'): string {
   const str = String(val ?? '').trim();
   return /^#[0-9a-fA-F]{3,8}$/.test(str) ? str : fallback;
+}
+
+export function validateSafeSmtpHost(
+  rawHost: unknown,
+  rawPort?: unknown
+): { valid: boolean; host?: string; port?: number; reason?: string } {
+  const host = String(rawHost ?? '').trim().replace(/[\r\n\0]/g, '').toLowerCase();
+  if (!host) {
+    return { valid: false, reason: 'SMTP host is required.' };
+  }
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost')
+  ) {
+    return { valid: false, reason: 'Internal, loopback, or metadata SMTP hosts are not permitted.' };
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrDisallowedIp(host)) {
+      return { valid: false, reason: 'Private, loopback, or link-local IP addresses are not permitted for SMTP.' };
+    }
+  } else if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host) || host.length > 253) {
+    return { valid: false, reason: 'SMTP host must be a valid public hostname or IPv4 address.' };
+  }
+
+  let port = 587;
+  if (rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== '') {
+    const parsedPort = Number(rawPort);
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      return { valid: false, reason: 'SMTP port must be an integer between 1 and 65535.' };
+    }
+    port = parsedPort;
+  }
+
+  return { valid: true, host, port };
+}
+
+export function sanitizeInstagramHandle(rawHandle: unknown, fallback = 'campusconnect'): string {
+  const cleaned = String(rawHandle ?? '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9._]/g, '')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+|\.+$/g, '');
+  if (!cleaned || cleaned.length < 2) {
+    return fallback;
+  }
+  return cleaned.slice(0, 40);
+}
+
+export function stripEmailHeaderCrlf(value: unknown): string {
+  return String(value ?? '').replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+export function redactSensitiveEmailVariables(vars: Record<string, any> | undefined): Record<string, any> {
+  const input = vars && typeof vars === 'object' ? vars : {};
+  const redacted: Record<string, any> = {};
+  for (const [k, v] of Object.entries(input)) {
+    const keyLower = k.toLowerCase();
+    if (
+      keyLower.includes('code') ||
+      keyLower.includes('token') ||
+      keyLower.includes('otp') ||
+      keyLower.includes('password') ||
+      keyLower.includes('secret')
+    ) {
+      redacted[k] = '[REDACTED]';
+    } else if (typeof v === 'string' && /(?:[?&](?:token|code|otp|secret)=)/i.test(v)) {
+      redacted[k] = v.replace(/([?&](?:token|code|otp|secret)=)[^&#]*/gi, '$1[REDACTED]');
+    } else {
+      redacted[k] = v;
+    }
+  }
+  return redacted;
 }
 
 export function isTrustedProxyIp(ipRaw: string): boolean {
