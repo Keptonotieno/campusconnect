@@ -279,7 +279,8 @@ function getCookieSecurityFlags(req: Request) {
   return {
     httpOnly: true,
     secure: isHttps,
-    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax'
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
+    partitioned: isHttps
   };
 }
 
