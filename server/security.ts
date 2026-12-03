@@ -136,6 +136,10 @@ const COMPROMISED_PASSWORDS = new Set([
   'welcome12345'
 ]);
 
+export function isCommonCompromisedPassword(password: string): boolean {
+  return COMPROMISED_PASSWORDS.has(password.trim().toLowerCase());
+}
+
 export function validatePasswordStrength(
   password: string,
   isAdmin = false
@@ -150,7 +154,7 @@ export function validatePasswordStrength(
   if (password.length > 128) {
     return { valid: false, message: 'Password cannot exceed 128 characters.' };
   }
-  if (COMPROMISED_PASSWORDS.has(password.trim().toLowerCase())) {
+  if (isCommonCompromisedPassword(password)) {
     return { valid: false, message: 'That password is on a blocked/compromised list. Please choose a unique passphrase.' };
   }
   if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {

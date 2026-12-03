@@ -47,7 +47,7 @@ export const InsightsPage: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
-  const activeAccount = selectedAccount || (accounts.length > 0 ? accounts[0] : null);
+  const activeAccount = selectedAccountId !== 'all' ? selectedAccount : null;
   const queryAccountId = selectedAccountId === 'all' ? 'ALL' : activeAccount?.id || 'ALL';
 
   const loadInsights = useCallback(async () => {
@@ -77,43 +77,75 @@ export const InsightsPage: React.FC = () => {
   }, [loadInsights]);
 
   const handleSyncInsights = async () => {
-    const targetId = activeAccount?.id || accounts.find(a => a.status === 'CONNECTED')?.id;
-    if (!targetId) {
+    const targetIds = activeAccount
+      ? [activeAccount.id]
+      : accounts.filter(a => a.status === 'CONNECTED' || a.status === 'EXPIRING_SOON').map(a => a.id);
+
+    if (targetIds.length === 0) {
       addToast('No Account Selected', 'Connect an Instagram account first to sync insights.', 'info');
       return;
     }
     setSyncing(true);
     try {
-      const res = await fetch('/api/instagram/insights/sync', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ accountId: targetId })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        addToast('Sync Failed', data.message || 'Could not retrieve insights.', 'error');
-        return;
+      let firstError: string | null = null;
+      for (const targetId of targetIds) {
+        const res = await fetch('/api/instagram/insights/sync', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: targetId })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok && !firstError) {
+          firstError = data.message || 'Could not retrieve insights.';
+        }
       }
       await refreshAccounts();
       await loadInsights();
-      const targetAcct = accounts.find(a => a.id === targetId);
+      if (firstError && targetIds.length === 1) {
+        addToast('Sync Failed', firstError, 'error');
+        return;
+      }
+      const singleAcct = targetIds.length === 1 ? accounts.find(a => a.id === targetIds[0]) : null;
       addToast(
         'Insights Synced',
-        targetAcct?.authMode === 'MANUAL'
+        singleAcct?.authMode === 'MANUAL'
           ? 'Workspace snapshot recorded.'
-          : 'Latest Instagram Graph API metrics stored.',
-        'success'
+          : targetIds.length > 1
+            ? `Synced insights snapshots for ${targetIds.length} account(s).`
+            : 'Latest Instagram Graph API metrics stored.',
+        firstError ? 'info' : 'success'
       );
     } finally {
       setSyncing(false);
     }
   };
 
-  const followerMetric = summary ? summary.followersCount : activeAccount?.followersCount ?? null;
-  const reachMetric = summary ? summary.reach : activeAccount?.reach28d ?? null;
-  const impressionsMetric = summary ? summary.impressions : activeAccount?.impressions28d ?? null;
-  const interactionsMetric = summary ? summary.interactions : activeAccount?.interactions28d ?? null;
+  const sumNullableAccounts = (getter: (a: typeof accounts[number]) => number | null | undefined): number | null => {
+    const nums = accounts.map(getter).filter((v): v is number => typeof v === 'number');
+    return nums.length > 0 ? nums.reduce((a, b) => a + b, 0) : null;
+  };
+
+  const followerMetric = summary
+    ? summary.followersCount
+    : activeAccount
+      ? activeAccount.followersCount ?? null
+      : sumNullableAccounts(a => a.followersCount);
+  const reachMetric = summary
+    ? summary.reach
+    : activeAccount
+      ? activeAccount.reach28d ?? null
+      : sumNullableAccounts(a => a.reach28d);
+  const impressionsMetric = summary
+    ? summary.impressions
+    : activeAccount
+      ? activeAccount.impressions28d ?? null
+      : sumNullableAccounts(a => a.impressions28d);
+  const interactionsMetric = summary
+    ? summary.interactions
+    : activeAccount
+      ? activeAccount.interactions28d ?? null
+      : sumNullableAccounts(a => a.interactions28d);
 
   const engagementRate =
     typeof reachMetric === 'number' && reachMetric > 0 && typeof interactionsMetric === 'number'
@@ -168,7 +200,7 @@ export const InsightsPage: React.FC = () => {
           <button
             type="button"
             onClick={handleSyncInsights}
-            disabled={syncing || accounts.length === 0 || !activeAccount}
+            disabled={syncing || accounts.length === 0}
             className="px-3.5 py-1.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-700 flex items-center gap-1.5 shadow-2xs cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-[#1D64EC] ${syncing ? 'animate-spin' : ''}`} />

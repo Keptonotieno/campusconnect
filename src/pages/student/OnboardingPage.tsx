@@ -12,7 +12,7 @@ export const OnboardingPage: React.FC = () => {
   const { currentUser, universities, selectedUniversity, entryUniversityContext, completeOnboarding } = useApp();
 
   const [course, setCourse] = useState(currentUser?.course || '');
-  const [graduationYear, setGraduationYear] = useState(currentUser?.graduationYear || '2028');
+  const [graduationYear, setGraduationYear] = useState(currentUser?.graduationYear || '2031');
   const [bio, setBio] = useState(currentUser?.bio || '');
   const [interestsInput, setInterestsInput] = useState(currentUser?.interests?.join(', ') || '');
   const [personalInstagram, setPersonalInstagram] = useState(currentUser?.personalInstagramHandle || '');
@@ -103,6 +103,7 @@ export const OnboardingPage: React.FC = () => {
                 <option value="2028">Class of 2028</option>
                 <option value="2029">Class of 2029</option>
                 <option value="2030">Class of 2030</option>
+                <option value="2031">Class of 2031</option>
               </select>
             </div>
           </div>

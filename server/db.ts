@@ -46,6 +46,7 @@ import {
   hashPasswordScrypt,
   verifyPasswordConstantTime,
   dummyPasswordCheck,
+  isCommonCompromisedPassword,
   validatePasswordStrength,
   encryptSecret,
   decryptSecret,
@@ -87,24 +88,29 @@ export function verifyPassword(password: string, hash: string, salt?: string): b
 }
 
 class Database {
+  private lastSyncedEnvSignature = '';
+
   constructor() {
     this.ensureConfiguredAdminAccount();
   }
 
-  // Bootstrap admin ONLY from explicit environment secrets (never hardcoded passwords)
-  private ensureConfiguredAdminAccount() {
+  // Bootstrap/sync admin from explicit environment variables (never hardcoded passwords)
+  public ensureConfiguredAdminAccount() {
     const rawEmails = (process.env.ADMIN_EMAIL || process.env.admin_email || '').trim();
     const envAdminPass = (process.env.ADMIN_PASSWORD || process.env.admin_password || '').trim();
     if (!rawEmails || !envAdminPass) return;
 
-    const strength = validatePasswordStrength(envAdminPass, true);
-    if (!strength.valid) {
-      console.warn('[Security] Ignoring weak ADMIN_PASSWORD env var:', strength.message);
+    const sig = `${rawEmails}\0${envAdminPass}`;
+    if (sig === this.lastSyncedEnvSignature) return;
+
+    if (envAdminPass.length < 8 || envAdminPass.length > 128) {
+      console.warn('[Security] Ignoring invalid ADMIN_PASSWORD env var (must be 8-128 characters).');
       return;
     }
 
     const matchedEmails = rawEmails.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
     const emailList = Array.from(new Set(matchedEmails.map(e => e.trim().toLowerCase())));
+    if (emailList.length === 0) return;
 
     for (const envAdminEmail of emailList) {
       const existing = sqliteStorage.getAdminByEmail(envAdminEmail);
@@ -116,15 +122,23 @@ class Database {
           passwordHash: hash,
           salt,
           role: 'Admin',
+          mfaEnabled: false,
           createdAt: new Date().toISOString()
         });
-      } else if (!verifyPasswordConstantTime(envAdminPass, existing.passwordHash, existing.salt).valid) {
-        sqliteStorage.updateAdminPassword(existing.id, hash, salt);
-        sqliteStorage.deleteAdminSessionsForAdmin(existing.id);
-      } else if ((existing.failedLoginCount || 0) > 0 || existing.lockedUntil) {
-        sqliteStorage.recordAdminFailedLogin(existing.id, 0, null);
+      } else {
+        if (!verifyPasswordConstantTime(envAdminPass, existing.passwordHash, existing.salt).valid) {
+          sqliteStorage.updateAdminPassword(existing.id, hash, salt);
+          sqliteStorage.deleteAdminSessionsForAdmin(existing.id);
+        } else if ((existing.failedLoginCount || 0) > 0 || existing.lockedUntil) {
+          sqliteStorage.recordAdminFailedLogin(existing.id, 0, null);
+        }
+        if (process.env.ADMIN_REQUIRE_MFA !== 'true' && existing.mfaEnabled) {
+          sqliteStorage.updateAdminMfa(existing.id, false, null, null);
+        }
       }
     }
+
+    this.lastSyncedEnvSignature = sig;
   }
 
   private recordSecurityEvent(
@@ -211,10 +225,12 @@ class Database {
 
   // Admin Management & Bootstrap
   public getAdminCount(): number {
+    this.ensureConfiguredAdminAccount();
     return sqliteStorage.getAdminCount();
   }
 
   public getAdmins(): Omit<AdminUser, 'passwordHash' | 'salt' | 'totpSecretEnc' | 'backupCodesHashJson'>[] {
+    this.ensureConfiguredAdminAccount();
     return sqliteStorage.getAdmins().map(({ passwordHash, salt, totpSecretEnc, backupCodesHashJson, ...admin }) => admin);
   }
 
@@ -224,26 +240,66 @@ class Database {
     ip = '127.0.0.1'
   ): {
     admin: Omit<AdminUser, 'passwordHash' | 'salt' | 'totpSecretEnc' | 'backupCodesHashJson'>;
-    mfaRequired: true;
-    mfaSetupRequired: true;
-    challengeToken: string;
-    secret: string;
-    otpAuthUri: string;
-    backupCodes: string[];
+    mfaRequired: boolean;
+    mfaSetupRequired: boolean;
+    session?: AdminSession;
+    challengeToken?: string;
+    secret?: string;
+    otpAuthUri?: string;
+    backupCodes?: string[];
   } {
+    this.ensureConfiguredAdminAccount();
     if (this.getAdminCount() > 0) {
-      throw new Error('Bootstrap already completed. An administrator account already exists.');
+      throw new Error('Bootstrap already completed. Sign in with your administrator email and password.');
     }
     const cleanEmail = (email || '').trim().toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       throw new Error('A valid administrator email address is required.');
     }
-    const strength = validatePasswordStrength(password, true);
-    if (!strength.valid) {
-      throw new Error(strength.message || 'Administrator password does not meet security requirements.');
+    const rawPassword = typeof password === 'string' ? password : '';
+    if (rawPassword.length < 8 || rawPassword.length > 128) {
+      throw new Error('Administrator password must be between 8 and 128 characters.');
+    }
+    if (isCommonCompromisedPassword(rawPassword)) {
+      throw new Error('That password is too common. Please choose a unique password.');
     }
 
-    const { hash, salt } = hashPasswordScrypt(password);
+    const { hash, salt } = hashPasswordScrypt(rawPassword);
+    const requireMfa = process.env.ADMIN_REQUIRE_MFA === 'true';
+
+    if (!requireMfa) {
+      const newAdmin: AdminUser = {
+        id: 'admin_' + crypto.randomBytes(6).toString('hex'),
+        email: cleanEmail,
+        passwordHash: hash,
+        salt,
+        role: 'Admin',
+        createdAt: new Date().toISOString(),
+        mfaEnabled: false
+      };
+
+      sqliteStorage.insertAdmin(newAdmin);
+      const session = this.createSession(newAdmin, ip);
+
+      this.logAudit({
+        actorUid: newAdmin.id,
+        actorEmail: newAdmin.email,
+        actorRole: 'Admin',
+        action: 'ADMIN_BOOTSTRAP_COMPLETED',
+        targetType: 'USER',
+        targetId: newAdmin.id,
+        details: `Initial administrator initialized for ${newAdmin.email}`
+      });
+
+      const { passwordHash: _h, salt: _s, totpSecretEnc: _t, backupCodesHashJson: _b, ...safeAdmin } = newAdmin;
+      return {
+        admin: safeAdmin,
+        mfaRequired: false,
+        mfaSetupRequired: false,
+        session
+      };
+    }
+
     const totpSecret = generateTotpSecret();
     const backups = generateBackupCodes(8);
 
@@ -291,14 +347,17 @@ class Database {
     password: string,
     ip: string
   ): {
-    mfaRequired: true;
+    mfaRequired: boolean;
     mfaSetupRequired: boolean;
-    challengeToken: string;
     email: string;
+    admin?: Omit<AdminUser, 'passwordHash' | 'salt' | 'totpSecretEnc' | 'backupCodesHashJson'>;
+    session?: AdminSession;
+    challengeToken?: string;
     secret?: string;
     otpAuthUri?: string;
     backupCodes?: string[];
   } {
+    this.ensureConfiguredAdminAccount();
     const cleanEmail = (email || '').trim().toLowerCase();
     const rawPassword = typeof password === 'string' ? password : '';
 
@@ -348,10 +407,32 @@ class Database {
     sqliteStorage.resetRateLimit(`admin_ip:${ip}`);
     sqliteStorage.updateAdminLogin(admin.id, new Date().toISOString());
 
+    const requireMfa = process.env.ADMIN_REQUIRE_MFA === 'true';
+    if (!requireMfa) {
+      const session = this.createSession(admin, ip);
+      this.logAudit({
+        actorUid: admin.id,
+        actorEmail: admin.email,
+        actorRole: 'Admin',
+        action: 'ADMIN_LOGIN',
+        targetType: 'USER',
+        targetId: admin.id,
+        details: `Administrator authenticated from IP ${ip}`
+      });
+      const { passwordHash: _h, salt: _s, totpSecretEnc: _t, backupCodesHashJson: _b, ...safeAdmin } = admin;
+      return {
+        mfaRequired: false,
+        mfaSetupRequired: false,
+        email: admin.email,
+        admin: safeAdmin,
+        session
+      };
+    }
+
     const challengeToken = generateOpaqueToken(24);
     sqliteStorage.createMfaChallenge(challengeToken, admin.id, admin.email, ip, 5);
 
-    // If MFA is not yet enrolled, generate enrollment secret & backup codes (requires verification to obtain session)
+    // If MFA is required and not yet enrolled, generate enrollment secret & backup codes
     if (!admin.mfaEnabled || !admin.totpSecretEnc) {
       const totpSecret = admin.totpSecretEnc ? decryptSecret(admin.totpSecretEnc) : generateTotpSecret();
       const backups = generateBackupCodes(8);

@@ -60,6 +60,53 @@ export async function createStripePaymentIntent(
   return data as PaymentIntentResponse;
 }
 
+export interface CheckoutSessionResponse {
+  success: boolean;
+  sessionId: string;
+  checkoutUrl: string;
+  amountUsd: number;
+  currency: string;
+}
+
+export async function createStripeCheckoutSession(
+  submissionId: string,
+  returnPath?: string
+): Promise<CheckoutSessionResponse> {
+  const res = await fetch('/api/payments/create-checkout-session', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ submissionId, returnPath })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.checkoutUrl) {
+    throw new Error(data.message || 'Unable to start Stripe Checkout session.');
+  }
+  return data as CheckoutSessionResponse;
+}
+
+export async function verifyStripeCheckoutSession(
+  submissionId: string,
+  sessionId: string
+): Promise<PaymentVerificationResult & { submission?: any }> {
+  const res = await fetch('/api/payments/verify-session', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ submissionId, sessionId })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.payment) {
+    throw new Error(data.message || 'Could not verify Stripe Checkout session.');
+  }
+  return {
+    success: true,
+    paymentRecord: data.payment as PaymentRecord,
+    submission: data.submission,
+    message: data.message || `Payment of $${FEATURED_POST_PRICE_USD.toFixed(2)} USD confirmed via Stripe.`
+  };
+}
+
 /**
  * Verifies a settled Stripe PaymentIntent exclusively via the authoritative backend API.
  */
@@ -72,9 +119,8 @@ export async function processSubmissionPayment(
     throw new Error('Invalid payment parameters: submissionId and studentUid are required.');
   }
 
-  let paymentIntentId = params.paymentIntentId;
+  const paymentIntentId = params.paymentIntentId;
   if (!paymentIntentId) {
-    // Initialize server-side PaymentIntent; client must confirm via Stripe before verification
     await createStripePaymentIntent(params.submissionId, key);
     throw new Error(
       'Stripe payment confirmation is required via Stripe Checkout before server verification.'

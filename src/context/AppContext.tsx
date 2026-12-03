@@ -1631,30 +1631,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const syncComments = async (accountId?: string) => {
-    const targetId = accountId || (selectedAccountId !== 'all' ? selectedAccountId : accounts.find(a => a.status === 'CONNECTED')?.id);
-    if (!targetId) {
-      addToast('Select Account', 'Choose a connected Instagram account to sync comments.', 'info');
+    const targetIds = accountId
+      ? [accountId]
+      : selectedAccountId !== 'all'
+        ? [selectedAccountId]
+        : accounts
+            .filter(a => a.status === 'CONNECTED' || a.status === 'EXPIRING_SOON')
+            .map(a => a.id);
+
+    if (targetIds.length === 0) {
+      addToast('Select Account', 'Choose or connect an Instagram account to sync comments.', 'info');
       return;
     }
-    const res = await fetch('/api/instagram/comments/sync', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: targetId })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      addToast('Sync Failed', data.message || 'Could not sync comments.', 'error');
-      return;
+
+    let totalSynced = 0;
+    let firstError: string | null = null;
+    for (const id of targetIds) {
+      const res = await fetch('/api/instagram/comments/sync', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: id })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (!firstError) firstError = data.message || 'Could not sync comments.';
+      } else {
+        totalSynced += Number(data.count || 0);
+      }
     }
+
     await refreshWorkspaceData();
-    const targetAcct = accounts.find(a => a.id === targetId);
+    if (firstError && targetIds.length === 1) {
+      addToast('Sync Failed', firstError, 'error');
+      return;
+    }
+    const singleAcct = targetIds.length === 1 ? accounts.find(a => a.id === targetIds[0]) : null;
     addToast(
       'Comments Synced',
-      targetAcct?.authMode === 'MANUAL'
-        ? `Loaded ${data.count ?? 0} comment(s) in workspace.`
-        : `Synchronized ${data.count ?? 0} comment(s) from Instagram.`,
-      'success'
+      singleAcct?.authMode === 'MANUAL'
+        ? `Loaded ${totalSynced} comment(s) in workspace.`
+        : targetIds.length > 1
+          ? `Synchronized ${totalSynced} comment(s) across ${targetIds.length} account(s).`
+          : `Synchronized ${totalSynced} comment(s) from Instagram.`,
+      firstError ? 'info' : 'success'
     );
   };
 
@@ -1682,30 +1702,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const syncConversations = async (accountId?: string) => {
-    const targetId = accountId || (selectedAccountId !== 'all' ? selectedAccountId : accounts.find(a => a.status === 'CONNECTED')?.id);
-    if (!targetId) {
-      addToast('Select Account', 'Choose a connected Instagram account to sync messages.', 'info');
+    const targetIds = accountId
+      ? [accountId]
+      : selectedAccountId !== 'all'
+        ? [selectedAccountId]
+        : accounts
+            .filter(a => a.status === 'CONNECTED' || a.status === 'EXPIRING_SOON')
+            .map(a => a.id);
+
+    if (targetIds.length === 0) {
+      addToast('Select Account', 'Choose or connect an Instagram account to sync messages.', 'info');
       return;
     }
-    const res = await fetch('/api/instagram/conversations/sync', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId: targetId })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      addToast('Sync Failed', data.message || 'Could not sync conversations.', 'error');
-      return;
+
+    let totalSynced = 0;
+    let firstError: string | null = null;
+    for (const id of targetIds) {
+      const res = await fetch('/api/instagram/conversations/sync', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: id })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (!firstError) firstError = data.message || 'Could not sync conversations.';
+      } else {
+        totalSynced += Number(data.count || 0);
+      }
     }
+
     await refreshWorkspaceData();
-    const targetAcct = accounts.find(a => a.id === targetId);
+    if (firstError && targetIds.length === 1) {
+      addToast('Sync Failed', firstError, 'error');
+      return;
+    }
+    const singleAcct = targetIds.length === 1 ? accounts.find(a => a.id === targetIds[0]) : null;
     addToast(
       'Inbox Synced',
-      targetAcct?.authMode === 'MANUAL'
-        ? `Loaded ${data.count ?? 0} conversation(s) in workspace.`
-        : `Synchronized ${data.count ?? 0} conversation(s) from Instagram.`,
-      'success'
+      singleAcct?.authMode === 'MANUAL'
+        ? `Loaded ${totalSynced} conversation(s) in workspace.`
+        : targetIds.length > 1
+          ? `Synchronized ${totalSynced} conversation(s) across ${targetIds.length} account(s).`
+          : `Synchronized ${totalSynced} conversation(s) from Instagram.`,
+      firstError ? 'info' : 'success'
     );
   };
 

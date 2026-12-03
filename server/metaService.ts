@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { sqliteStorage } from './sqlite';
-import { sha256Hex, timingSafeEqualStr } from './security';
+import { sha256Hex, signFileAccessToken, timingSafeEqualStr } from './security';
 import {
   InstagramAccount,
   InstagramPost,
@@ -399,9 +399,39 @@ export async function checkAndRefreshAccountHealth(accountId: string): Promise<{
   }
 }
 
+function extractInternalFileId(rawUrl: string): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const match = rawUrl.match(/\/api\/files\/([a-zA-Z0-9_-]{8,80})(?:[?#]|$)/);
+  return match ? match[1] : null;
+}
+
+function isVideoMedia(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  if (/\.mp4(\?|$)/i.test(rawUrl)) return true;
+  const fid = extractInternalFileId(rawUrl);
+  if (fid) {
+    const rec = sqliteStorage.getUploadedFile(fid);
+    if (rec?.mimeType === 'video/mp4' || rec?.ext === 'mp4') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildPublicMediaUrl(rawUrl: string, publicBaseUrl?: string): string {
   if (!rawUrl) return rawUrl;
-  if (/^https?:\/\//i.test(rawUrl)) return rawUrl;
+  let pathOrUrl = rawUrl.trim();
+  const fid = pathOrUrl.startsWith('/api/files/') ? extractInternalFileId(pathOrUrl) : null;
+  if (fid) {
+    const rec = sqliteStorage.getUploadedFile(fid);
+    if (rec && !rec.isPublic) {
+      const signed = signFileAccessToken(fid, 1800);
+      pathOrUrl = `/api/files/${fid}?exp=${signed.exp}&sig=${signed.sig}`;
+    } else {
+      pathOrUrl = `/api/files/${fid}`;
+    }
+  }
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
   const base = (publicBaseUrl || process.env.APP_URL || '').trim().replace(/\/+$/, '');
   if (!base) {
     throw new MetaApiError(
@@ -409,7 +439,7 @@ function buildPublicMediaUrl(rawUrl: string, publicBaseUrl?: string): string {
       { statusCode: 400 }
     );
   }
-  return `${base}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+  return `${base}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
 }
 
 export async function publishPostToMetaGraph(
@@ -479,7 +509,7 @@ export async function publishPostToMetaGraph(
       const childIds: string[] = [];
       for (const media of post.mediaUrls) {
         const resolvedUrl = buildPublicMediaUrl(media, publicBaseUrl);
-        const isVideo = /\.mp4(\?|$)/i.test(resolvedUrl);
+        const isVideo = isVideoMedia(media) || isVideoMedia(resolvedUrl);
         const childPayload: Record<string, string> = {
           is_carousel_item: 'true',
           access_token: token
@@ -522,22 +552,24 @@ export async function publishPostToMetaGraph(
       }
       creationId = carouselRes.id;
     } else {
-      const resolvedUrl = buildPublicMediaUrl(post.mediaUrls[0], publicBaseUrl);
+      const rawMedia = post.mediaUrls[0];
+      const resolvedUrl = buildPublicMediaUrl(rawMedia, publicBaseUrl);
+      const videoDetected = isVideoMedia(rawMedia) || isVideoMedia(resolvedUrl);
       const payload: Record<string, string> = {
         caption: fullCaption,
         access_token: token
       };
-      if (post.mediaType === 'REELS') {
+      if (post.mediaType === 'REELS' || post.mediaType === 'VIDEO') {
         payload.media_type = 'REELS';
         payload.video_url = resolvedUrl;
       } else if (post.mediaType === 'STORY') {
         payload.media_type = 'STORIES';
-        if (/\.mp4(\?|$)/i.test(resolvedUrl)) {
+        if (videoDetected) {
           payload.video_url = resolvedUrl;
         } else {
           payload.image_url = resolvedUrl;
         }
-      } else if (/\.mp4(\?|$)/i.test(resolvedUrl)) {
+      } else if (videoDetected) {
         payload.media_type = 'REELS';
         payload.video_url = resolvedUrl;
       } else {

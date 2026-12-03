@@ -699,7 +699,7 @@ export const AdminPortalPage: React.FC = () => {
     }
   };
 
-  // Handle Bootstrap (12+ char strong password -> triggers MFA enrollment challenge)
+  // Handle Bootstrap (8+ char password -> enters dashboard directly unless optional MFA is enabled)
   const handleBootstrapSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -708,8 +708,8 @@ export const AdminPortalPage: React.FC = () => {
       setAuthError('Passwords do not match.');
       return;
     }
-    if (authPassword.length < 12) {
-      setAuthError('Administrator password must be at least 12 characters with uppercase, lowercase, number, and symbol.');
+    if (authPassword.length < 8) {
+      setAuthError('Administrator password must be at least 8 characters long.');
       return;
     }
 
@@ -1356,12 +1356,12 @@ export const AdminPortalPage: React.FC = () => {
               }`}>
                 {isBootstrapped ? 'Administrator Sign In' : 'Initial Administrator Bootstrap'}
               </h1>
-              <div className="space-y-1">
+              <div className="space-y-1 text-xs text-slate-500">
                 {mfaChallenge
                   ? 'Two-Factor Authentication Required. Enter the 6-digit TOTP code from your authenticator app.'
                   : isBootstrapped
-                    ? 'Administrative authentication. Enter your credentials to initiate MFA verification.'
-                    : 'Bootstrap your primary administrator credentials with mandatory 2FA enrollment.'}
+                    ? 'Enter your administrator email and password to access the dashboard.'
+                    : 'One-time setup: Create your administrator email and password.'}
               </div>
             </div>
           </div>
@@ -1521,7 +1521,7 @@ export const AdminPortalPage: React.FC = () => {
                   className="w-full py-3.5 rounded-xl bg-[#1D64EC] hover:bg-blue-600 text-white font-bold text-xs shadow-md shadow-blue-600/20 transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {authLoading && <RefreshCw className="w-4 h-4 animate-spin" />}
-                  <span>{authLoading ? 'Verifying Credentials...' : 'Continue to 2FA Verification'}</span>
+                  <span>{authLoading ? 'Signing In...' : 'Sign In to Admin Dashboard'}</span>
                 </button>
               </div>
 
@@ -1538,7 +1538,7 @@ export const AdminPortalPage: React.FC = () => {
           ) : (
             <form onSubmit={handleBootstrapSubmit} className="space-y-4">
               <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-600 dark:text-blue-300 text-xs">
-                One-time setup: Bootstrap your primary administrator credentials (min 12 chars with uppercase, lowercase, digit, symbol) and enroll MFA.
+                One-time setup: Set your administrator email and password (min 8 characters) to access the dashboard.
               </div>
 
               <div>
@@ -1559,15 +1559,15 @@ export const AdminPortalPage: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold mb-1.5">
-                  Create Strong Password (min 12 characters)
+                  Create Admin Password (min 8 characters)
                 </label>
                 <input
                   type="password"
                   required
-                  minLength={12}
+                  minLength={8}
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
-                  placeholder="••••••••••••"
+                  placeholder="••••••••"
                   className={`w-full rounded-xl px-4 py-3 text-xs focus:outline-none ${
                     isDarkMode ? 'bg-[#070B16] border border-slate-700 text-white' : 'bg-slate-50 border border-slate-200 text-slate-900'
                   }`}
@@ -1576,15 +1576,15 @@ export const AdminPortalPage: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold mb-1.5">
-                  Confirm Master Password
+                  Confirm Admin Password
                 </label>
                 <input
                   type="password"
                   required
-                  minLength={12}
+                  minLength={8}
                   value={authConfirmPassword}
                   onChange={(e) => setAuthConfirmPassword(e.target.value)}
-                  placeholder="Confirm master password"
+                  placeholder="Confirm admin password"
                   className={`w-full rounded-xl px-4 py-3 text-xs focus:outline-none ${
                     isDarkMode ? 'bg-[#070B16] border border-slate-700 text-white' : 'bg-slate-50 border border-slate-200 text-slate-900'
                   }`}
@@ -1598,7 +1598,7 @@ export const AdminPortalPage: React.FC = () => {
                   className="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md transition-all cursor-pointer disabled:opacity-50 flex items-center justify-center gap-2"
                 >
                   {authLoading && <RefreshCw className="w-4 h-4 animate-spin" />}
-                  <span>{authLoading ? 'Initializing Administrator...' : 'Bootstrap & Configure 2FA'}</span>
+                  <span>{authLoading ? 'Creating Admin Account...' : 'Create Admin Account & Enter'}</span>
                 </button>
               </div>
             </form>

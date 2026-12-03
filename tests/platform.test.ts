@@ -917,4 +917,338 @@ test('CampusConnect End-to-End Platform Audit Suite', async t => {
     assert.equal(verifRes.json?.success, true);
     assert.equal(verifRes.json?.deferred, true);
   });
+
+  await t.test('10. VIDEO Post Type, Scheduled Private MP4 Dynamic Re-Signing & Multi-Account Insights Aggregation', async () => {
+    // Restore Meta config & connect a Meta OAuth account for User B
+    process.env.META_APP_ID = 'meta_test_app_12345';
+    process.env.META_APP_SECRET = 'meta_test_secret_abcdef_987654';
+    process.env.META_WEBHOOK_VERIFY_TOKEN = 'meta_verify_token_xyz';
+
+    const urlRes = await userB.request('GET', '/api/instagram/oauth/url');
+    assert.equal(urlRes.status, 200);
+    const state = new URL(urlRes.json.authUrl).searchParams.get('state')!;
+    const cbRes = await anon.request('GET', `/api/instagram/oauth/callback?code=auth_vid_ok&state=${encodeURIComponent(state)}`);
+    assert.equal(cbRes.status, 200);
+
+    const acctsRes = await userB.request('GET', '/api/instagram/accounts');
+    const oauthAcct = acctsRes.json.accounts.find((a: any) => a.authMode === 'META_OAUTH');
+    assert.ok(oauthAcct, 'Meta OAuth account should exist for User B');
+
+    // Upload private MP4 and create a SCHEDULED VIDEO post using the unsigned /api/files/:id reference
+    const mp4Up = await userB.request('POST', '/api/instagram/posts/upload', { dataUrl: VALID_MP4_DATA_URL });
+    assert.equal(mp4Up.status, 201);
+    const unsignedVideoUrl = mp4Up.json.url as string;
+
+    const schedVidRes = await userB.request('POST', '/api/instagram/posts', {
+      accountId: oauthAcct.id,
+      mediaType: 'VIDEO',
+      mediaUrls: [unsignedVideoUrl],
+      caption: 'Campus tour reel',
+      status: 'SCHEDULED',
+      scheduledFor: new Date(Date.now() + 60_000).toISOString()
+    });
+    assert.equal(schedVidRes.status, 201);
+    assert.equal(schedVidRes.json.post.mediaType, 'VIDEO', 'VIDEO mediaType must be preserved');
+    const videoPostId = schedVidRes.json.post.id as string;
+
+    // Put schedule in the past and run scheduler tick
+    sqliteStorage.upsertInstagramPost({
+      ...schedVidRes.json.post,
+      scheduledFor: new Date(Date.now() - 5000).toISOString()
+    });
+    const callCountBefore = recordedMetaCalls.length;
+    const tickRes = await processScheduledPostsTick(appBaseUrl);
+    assert.equal(tickRes.published, 1);
+
+    const newMetaCalls = recordedMetaCalls.slice(callCountBefore);
+    const mediaCreateCall = newMetaCalls.find(c => c.path.endsWith('/ig_biz_17841400001/media') && c.method === 'POST');
+    assert.ok(mediaCreateCall, 'Expected Meta Graph /media call for scheduled VIDEO post');
+    assert.equal(mediaCreateCall!.body?.media_type, 'REELS');
+    assert.match(String(mediaCreateCall!.body?.video_url || ''), /\/api\/files\/[a-zA-Z0-9_-]+\?exp=\d+&sig=[a-f0-9]+/);
+
+    // Verify anonymous Meta server can actually download the dynamically signed private MP4
+    const signedUrlObj = new URL(mediaCreateCall!.body.video_url);
+    const publicFetch = await anon.request('GET', `${signedUrlObj.pathname}${signedUrlObj.search}`);
+    assert.equal(publicFetch.status, 200);
+
+    const publishedVid = sqliteStorage.getInstagramPostById(videoPostId);
+    assert.equal(publishedVid?.status, 'PUBLISHED');
+    assert.equal(publishedVid?.igMediaId, 'ig_media_777001');
+
+    // Sync Insights across multiple accounts & verify 'ALL' endpoint preserves null vs real sums
+    const manualCreator = acctsRes.json.accounts.find((a: any) => a.username === 'campus_manual_creator');
+    assert.ok(manualCreator);
+    await userB.request('PATCH', `/api/instagram/accounts/${manualCreator.id}`, { followersCount: 500 });
+    await userB.request('POST', '/api/instagram/insights/sync', { accountId: manualCreator.id });
+    await userB.request('POST', '/api/instagram/insights/sync', { accountId: oauthAcct.id });
+
+    const allIns = await userB.request('GET', '/api/instagram/insights?range=28d');
+    assert.equal(allIns.status, 200);
+    // campus_manual_biz (1500) + campus_manual_creator (500) + campus_biz_a (1450) = 3450
+    assert.equal(allIns.json.summary.followersCount, 3450);
+  });
+
+  await t.test('11. Stripe Hosted Checkout Session, Verification, Signed Webhook & IDOR Protection', async () => {
+    const userC = new CookieClient(appBaseUrl);
+    const regC = await userC.request('POST', '/api/users/register', {
+      name: 'Clara Student',
+      email: 'clara@campus.edu',
+      password: 'StrongPassword#2026'
+    });
+    assert.equal(regC.status, 201);
+
+    // Discover a valid seeded campus
+    const campusesRes = await userB.request('GET', '/api/campuses');
+    assert.equal(campusesRes.status, 200);
+    const campus = campusesRes.json.campuses[0];
+    assert.ok(campus?.slug, 'Seeded campus should exist');
+
+    // Create two student submissions belonging to User B
+    const createSub = async (caption: string) => {
+      const res = await userB.request('POST', '/api/submissions', {
+        studentDisplayName: 'Bob Competitor',
+        studentEmail: 'bob@campus.edu',
+        personalInstagramHandle: 'bob_campus',
+        graduationYear: '2028',
+        major: 'Computer Science',
+        universityId: campus.id,
+        universityName: campus.universityName,
+        universitySlug: campus.slug,
+        caption,
+        originalImagePath: VALID_PNG_DATA_URL,
+        publicationConsent: true,
+        rightsConfirmed: true,
+        termsAgreed: true
+      });
+      assert.equal(res.status, 201, `Submission failed: ${JSON.stringify(res.json)}`);
+      return res.json.submission.id as string;
+    };
+
+    const subId1 = await createSub('First submission for checkout');
+    const subId2 = await createSub('Second submission for webhook settlement');
+
+    // Configure Stripe environment & wrap globalThis.fetch for api.stripe.com only
+    process.env.STRIPE_SECRET_KEY = 'sk_test_mock_secret_123';
+    process.env.STRIPE_PUBLISHABLE_KEY = 'pk_test_mock_pub_123';
+    process.env.STRIPE_WEBHOOK_SECRET = 'whsec_test_mock_secret_987';
+
+    const payCfg = await userB.request('GET', '/api/payment-config');
+    assert.equal(payCfg.status, 200);
+    assert.equal(payCfg.json.stripeConfigured, true);
+
+    let mockSessionPaymentStatus: 'paid' | 'unpaid' = 'unpaid';
+    let lastRequestedSuccessUrl = '';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input?.url || '';
+      if (urlStr === 'https://api.stripe.com/v1/checkout/sessions' && init?.method === 'POST') {
+        const bodyParams = new URLSearchParams(String(init.body || ''));
+        assert.equal(bodyParams.get('line_items[0][price_data][unit_amount]'), '600');
+        assert.equal(bodyParams.get('metadata[submissionId]'), subId1);
+        assert.equal(bodyParams.get('metadata[studentUid]'), regB_id(userB));
+        const successUrl = bodyParams.get('success_url') || '';
+        lastRequestedSuccessUrl = successUrl;
+        assert.ok(successUrl.startsWith(appBaseUrl), `success_url must stay on app origin: ${successUrl}`);
+        return new Response(
+          JSON.stringify({
+            id: 'cs_test_session_101',
+            url: 'https://checkout.stripe.com/c/pay/cs_test_session_101'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr === 'https://api.stripe.com/v1/checkout/sessions/cs_test_session_101' && init?.method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            id: 'cs_test_session_101',
+            payment_status: mockSessionPaymentStatus,
+            amount_total: 600,
+            currency: 'usd',
+            payment_intent: 'pi_test_settled_101',
+            metadata: {
+              submissionId: subId1,
+              studentUid: regB_id(userB)
+            }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return originalFetch(input, init);
+    }) as typeof fetch;
+
+    function regB_id(_client: CookieClient) {
+      const sub = sqliteStorage.getSubmissionById(subId1)!;
+      return sub.studentUid;
+    }
+
+    try {
+      // Create Stripe Checkout Session (malicious protocol-relative returnPath ignored safely)
+      const csRes = await userB.request('POST', '/api/payments/create-checkout-session', {
+        submissionId: subId1,
+        returnPath: '//evil.attacker.example/steal'
+      });
+      assert.equal(csRes.status, 200);
+      assert.equal(csRes.json.sessionId, 'cs_test_session_101');
+      assert.equal(csRes.json.checkoutUrl, 'https://checkout.stripe.com/c/pay/cs_test_session_101');
+      assert.ok(lastRequestedSuccessUrl.startsWith(`${appBaseUrl}/submit/`));
+
+      // Also test valid relative returnPath
+      const csValidPath = await userB.request('POST', '/api/payments/create-checkout-session', {
+        submissionId: subId1,
+        returnPath: '/student'
+      });
+      assert.equal(csValidPath.status, 200);
+      assert.ok(lastRequestedSuccessUrl.startsWith(`${appBaseUrl}/student`));
+
+      // IDOR check: User C cannot verify User B's checkout session
+      const idorRes = await userC.request('POST', '/api/payments/verify-session', {
+        submissionId: subId1,
+        sessionId: 'cs_test_session_101'
+      });
+      assert.equal(idorRes.status, 403);
+
+      // Unpaid session rejected cleanly
+      const unpaidRes = await userB.request('POST', '/api/payments/verify-session', {
+        submissionId: subId1,
+        sessionId: 'cs_test_session_101'
+      });
+      assert.equal(unpaidRes.status, 402);
+
+      // Mark session paid -> verification succeeds & settles submission
+      mockSessionPaymentStatus = 'paid';
+      const verifyOk = await userB.request('POST', '/api/payments/verify-session', {
+        submissionId: subId1,
+        sessionId: 'cs_test_session_101'
+      });
+      assert.equal(verifyOk.status, 200);
+      assert.equal(verifyOk.json.success, true);
+      assert.equal(verifyOk.json.submission.paymentStatus, 'PAYMENT_CONFIRMED');
+      assert.equal(verifyOk.json.submission.paymentReference, 'pi_test_settled_101');
+      assert.equal(verifyOk.json.submission.paymentAmount, 6);
+
+      // Helper to sign Stripe webhooks
+      const signStripePayload = (payloadStr: string) => {
+        const ts = Math.floor(Date.now() / 1000);
+        const sig = crypto
+          .createHmac('sha256', process.env.STRIPE_WEBHOOK_SECRET!)
+          .update(`${ts}.${payloadStr}`)
+          .digest('hex');
+        return `t=${ts},v1=${sig}`;
+      };
+
+      // Invalid webhook signature rejected
+      const badHook = await anon.request('POST', '/api/payments/webhook', JSON.stringify({ id: 'evt_bad' }), {
+        'stripe-signature': 't=12345,v1=' + '0'.repeat(64)
+      });
+      assert.equal(badHook.status, 401);
+
+      // Replay checkout.session.completed for subId1 -> deduplicated by payment_intent
+      const dupPayload = JSON.stringify({
+        id: 'evt_cs_dup_101',
+        type: 'checkout.session.completed',
+        data: {
+          object: {
+            id: 'cs_test_session_101',
+            payment_intent: 'pi_test_settled_101',
+            amount_total: 600,
+            currency: 'usd',
+            metadata: { submissionId: subId1, studentUid: regB_id(userB), universityId: 'harvard' }
+          }
+        }
+      });
+      const dupHook = await anon.request('POST', '/api/payments/webhook', dupPayload, {
+        'stripe-signature': signStripePayload(dupPayload)
+      });
+      assert.equal(dupHook.status, 200);
+      assert.equal(dupHook.json.duplicate, true);
+
+      // Settle subId2 purely via signed checkout.session.completed webhook
+      const sub2Payload = JSON.stringify({
+        id: 'evt_cs_sub2_202',
+        type: 'checkout.session.completed',
+        data: {
+          object: {
+            id: 'cs_test_session_202',
+            payment_intent: 'pi_test_settled_202',
+            amount_total: 600,
+            currency: 'usd',
+            metadata: { submissionId: subId2, studentUid: regB_id(userB), universityId: 'harvard' }
+          }
+        }
+      });
+      const sub2Hook = await anon.request('POST', '/api/payments/webhook', sub2Payload, {
+        'stripe-signature': signStripePayload(sub2Payload)
+      });
+      assert.equal(sub2Hook.status, 200);
+      assert.equal(sub2Hook.json.duplicate, false);
+      assert.equal(sub2Hook.json.status, 'CONFIRMED');
+
+      const settledSub2 = sqliteStorage.getSubmissionById(subId2)!;
+      assert.equal(settledSub2.paymentStatus, 'PAYMENT_CONFIRMED');
+      assert.equal(settledSub2.paymentReference, 'pi_test_settled_202');
+      assert.equal(settledSub2.paymentAmount, 6);
+    } finally {
+      globalThis.fetch = originalFetch;
+      delete process.env.STRIPE_SECRET_KEY;
+      delete process.env.STRIPE_PUBLISHABLE_KEY;
+      delete process.env.STRIPE_WEBHOOK_SECRET;
+    }
+  });
+
+  await t.test('12. Direct 1-Step Admin Login via Environment Variables (No Mandatory MFA)', async () => {
+    const adminClient = new CookieClient(appBaseUrl);
+    const prevEmail = process.env.ADMIN_EMAIL;
+    const prevPass = process.env.ADMIN_PASSWORD;
+    const prevMfa = process.env.ADMIN_REQUIRE_MFA;
+
+    try {
+      delete process.env.ADMIN_REQUIRE_MFA;
+      process.env.ADMIN_EMAIL = 'campusconnect@gmail.com';
+      // Passphrase without uppercase letters or digits
+      process.env.ADMIN_PASSWORD = 'keptonotieno@gmail.com';
+
+      const statusRes = await anon.request('GET', '/api/auth/admin-status');
+      assert.equal(statusRes.status, 200);
+      assert.equal(statusRes.json.bootstrapped, true);
+      assert.ok(statusRes.json.adminCount >= 1);
+
+      // Wrong password must still fail with 401
+      const badLogin = await adminClient.request('POST', '/api/auth/admin-login', {
+        email: 'campusconnect@gmail.com',
+        password: 'wrong-password-123'
+      });
+      assert.equal(badLogin.status, 401);
+
+      // Valid env-configured email + password unlocks admin session directly in 1 step
+      const okLogin = await adminClient.request('POST', '/api/auth/admin-login', {
+        email: 'campusconnect@gmail.com',
+        password: 'keptonotieno@gmail.com'
+      });
+      assert.equal(okLogin.status, 200);
+      assert.equal(okLogin.json.success, true);
+      assert.equal(okLogin.json.mfaRequired, false);
+      assert.equal(okLogin.json.admin.email, 'campusconnect@gmail.com');
+
+      const meRes = await adminClient.request('GET', '/api/auth/admin-me');
+      assert.equal(meRes.status, 200);
+      assert.equal(meRes.json.authenticated, true);
+      assert.equal(meRes.json.admin.email, 'campusconnect@gmail.com');
+
+      const overviewRes = await adminClient.request('GET', '/api/admin/overview');
+      assert.equal(overviewRes.status, 200);
+
+      // Logout clears session cleanly
+      const logoutRes = await adminClient.request('POST', '/api/auth/admin-logout', {});
+      assert.equal(logoutRes.status, 200);
+      const afterLogout = await adminClient.request('GET', '/api/auth/admin-me');
+      assert.equal(afterLogout.status, 401);
+    } finally {
+      if (prevEmail === undefined) delete process.env.ADMIN_EMAIL;
+      else process.env.ADMIN_EMAIL = prevEmail;
+      if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+      else process.env.ADMIN_PASSWORD = prevPass;
+      if (prevMfa === undefined) delete process.env.ADMIN_REQUIRE_MFA;
+      else process.env.ADMIN_REQUIRE_MFA = prevMfa;
+    }
+  });
 });

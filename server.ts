@@ -1,6 +1,4 @@
-import dotenv from 'dotenv';
-dotenv.config();
-
+import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import fs from 'node:fs';
 import path from 'path';
@@ -482,6 +480,21 @@ app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
   try {
     const { email, password } = req.body || {};
     const result = dbInstance.bootstrapAdmin(email, password, clientIp);
+
+    if (!result.mfaRequired && result.session) {
+      res.cookie('admin_session_token', result.session.token, {
+        ...getCookieSecurityFlags(req),
+        maxAge: 4 * 60 * 60 * 1000
+      });
+      return res.status(201).json({
+        success: true,
+        message: 'Administrator account created and signed in.',
+        admin: result.admin,
+        mfaRequired: false,
+        expiresAt: result.session.expiresAt
+      });
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Administrator account created. Complete MFA enrollment to start your session.',
@@ -505,13 +518,28 @@ app.post('/api/auth/admin-login', (req: Request, res: Response) => {
   try {
     const { email, password } = req.body || {};
     const clientIp = getNormalizedClientIp(req);
-    const challenge = dbInstance.loginAdmin(email, password, clientIp);
+    const result = dbInstance.loginAdmin(email, password, clientIp);
+
+    if (!result.mfaRequired && result.session) {
+      res.cookie('admin_session_token', result.session.token, {
+        ...getCookieSecurityFlags(req),
+        maxAge: 4 * 60 * 60 * 1000
+      });
+      return res.json({
+        success: true,
+        message: 'Administrator signed in successfully.',
+        mfaRequired: false,
+        admin: result.admin,
+        expiresAt: result.session.expiresAt
+      });
+    }
+
     return res.json({
       success: true,
-      message: challenge.mfaSetupRequired
+      message: result.mfaSetupRequired
         ? 'Scan or copy your MFA authenticator key and enter your 6-digit verification code.'
         : 'Enter the 6-digit verification code from your authenticator app.',
-      ...challenge
+      ...result
     });
   } catch (err: any) {
     const status = err.message?.includes('wait') ? 429 : 401;
@@ -1402,7 +1430,7 @@ app.post('/api/instagram/posts', requireUserOrAdminAuth, async (req: Authenticat
       return res.status(400).json({ error: 'BadRequest', message: 'Instagram captions cannot exceed 2,200 characters.' });
     }
 
-    const mediaType = (['IMAGE', 'CAROUSEL', 'REELS', 'STORY'].includes(String(body.mediaType))
+    const mediaType = (['IMAGE', 'VIDEO', 'CAROUSEL', 'REELS', 'STORY'].includes(String(body.mediaType))
       ? String(body.mediaType)
       : 'IMAGE') as InstagramPost['mediaType'];
     const mediaUrls = resolvePostMediaUrls(body.mediaUrls, actorUid, isAdmin);
@@ -1505,7 +1533,7 @@ app.put('/api/instagram/posts/:id', requireUserOrAdminAuth, (req: AuthenticatedU
       caption: nextCaption,
       hashtags: typeof body.hashtags === 'string' ? body.hashtags.trim() : existing.hashtags,
       mediaUrls: nextMediaUrls,
-      mediaType: (['IMAGE', 'CAROUSEL', 'REELS', 'STORY'].includes(String(body.mediaType))
+      mediaType: (['IMAGE', 'VIDEO', 'CAROUSEL', 'REELS', 'STORY'].includes(String(body.mediaType))
         ? String(body.mediaType)
         : existing.mediaType) as InstagramPost['mediaType'],
       status: nextStatus,
@@ -3197,6 +3225,239 @@ app.post('/api/payments/verify', requireUserAuth, async (req: AuthenticatedUserR
   }
 });
 
+app.post('/api/payments/create-checkout-session', requireUserAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  try {
+    const { submissionId, returnPath } = req.body || {};
+    if (!submissionId) {
+      return res.status(400).json({ error: 'BadRequest', message: 'submissionId is required.' });
+    }
+
+    const sub = dbInstance.getSubmissionById(String(submissionId));
+    if (!sub) {
+      return res.status(404).json({ error: 'NotFound', message: 'Submission not found.' });
+    }
+    if (sub.studentUid !== req.user!.id) {
+      return res.status(403).json({ error: 'Forbidden', message: 'You can only pay for your own submission.' });
+    }
+    if (sub.paymentStatus === 'PAYMENT_CONFIRMED') {
+      return res.status(409).json({ error: 'AlreadyPaid', message: 'This submission has already been paid and confirmed.' });
+    }
+
+    const { publishableKey, secretKey } = resolveStripeCredentials();
+    if (!secretKey || !publishableKey) {
+      return res.status(503).json({
+        error: 'PaymentGatewayNotConfigured',
+        message: 'Live Stripe payment processing requires STRIPE_SECRET_KEY and VITE_STRIPE_PUBLISHABLE_KEY.'
+      });
+    }
+
+    const baseUrl = getBaseUrl(req);
+    const defaultPath = sub.universitySlug ? `/submit/${encodeURIComponent(sub.universitySlug)}` : '/student';
+    const rawPath = typeof returnPath === 'string' && returnPath.startsWith('/') && !returnPath.startsWith('//')
+      ? returnPath
+      : defaultPath;
+    const cleanReturnUrl = new URL(rawPath, baseUrl);
+    cleanReturnUrl.searchParams.delete('stripe_session_id');
+    cleanReturnUrl.searchParams.delete('submission_id');
+    cleanReturnUrl.searchParams.delete('stripe_cancel');
+
+    const successUrl = new URL(cleanReturnUrl.toString());
+    successUrl.searchParams.set('submission_id', sub.id);
+    const sep = successUrl.search ? '&' : '?';
+    const successUrlStr = `${successUrl.toString()}${sep}stripe_session_id={CHECKOUT_SESSION_ID}`;
+
+    const cancelUrl = new URL(cleanReturnUrl.toString());
+    cancelUrl.searchParams.set('stripe_cancel', '1');
+    cancelUrl.searchParams.set('submission_id', sub.id);
+
+    const bodyParams = new URLSearchParams({
+      mode: 'payment',
+      'payment_method_types[0]': 'card',
+      'line_items[0][price_data][currency]': 'usd',
+      'line_items[0][price_data][unit_amount]': '600',
+      'line_items[0][price_data][product_data][name]': `CampusConnect Featured Post — ${sub.universityName || 'Campus Spotlight'}`,
+      'line_items[0][price_data][product_data][description]': `One-time submission review fee for @${(sub.personalInstagramHandle || sub.instagramHandle || 'student').replace(/^@/, '')}`,
+      'line_items[0][quantity]': '1',
+      success_url: successUrlStr,
+      cancel_url: cancelUrl.toString(),
+      'metadata[submissionId]': sub.id,
+      'metadata[studentUid]': req.user!.id,
+      'metadata[universityId]': sub.universityId,
+      'payment_intent_data[metadata][submissionId]': sub.id,
+      'payment_intent_data[metadata][studentUid]': req.user!.id,
+      'payment_intent_data[metadata][universityId]': sub.universityId
+    });
+    if (req.user?.email) {
+      bodyParams.set('customer_email', req.user.email);
+    }
+
+    const stripeController = new AbortController();
+    const stripeTimer = setTimeout(() => stripeController.abort(), 12000);
+    const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${secretKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Idempotency-Key': `cs_create_${sub.id}_${req.user!.id}_${Date.now()}`
+      },
+      body: bodyParams.toString(),
+      signal: stripeController.signal
+    }).finally(() => clearTimeout(stripeTimer));
+
+    const session: any = await stripeRes.json().catch(() => ({}));
+    if (!stripeRes.ok || !session?.id || !session?.url) {
+      return res.status(502).json({
+        error: 'StripeError',
+        message: session?.error?.message || 'Unable to initialize Stripe Checkout Session.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      sessionId: session.id,
+      checkoutUrl: session.url,
+      amountUsd: 6.00,
+      currency: 'USD'
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return res.status(504).json({ error: 'GatewayTimeout', message: 'Stripe timed out. Please try again.' });
+    }
+    return res.status(500).json({ error: 'CheckoutInitFailed', message: 'Could not initialize Stripe checkout session.' });
+  }
+});
+
+app.post('/api/payments/verify-session', requireUserAuth, async (req: AuthenticatedUserRequest, res: Response) => {
+  try {
+    const { submissionId, sessionId } = req.body || {};
+    if (!submissionId || !sessionId) {
+      return res.status(400).json({
+        error: 'BadRequest',
+        message: 'submissionId and Stripe sessionId are required.'
+      });
+    }
+
+    const sub = dbInstance.getSubmissionById(String(submissionId));
+    if (!sub) {
+      return res.status(404).json({ error: 'NotFound', message: 'Submission not found.' });
+    }
+    if (sub.studentUid !== req.user!.id) {
+      dbInstance.logSecurityEvent(
+        'HIGH',
+        'PAYMENT_IDOR_ATTEMPT',
+        `Student ${req.user!.email} attempted to verify checkout session for another user's submission ${sub.id}`,
+        req.user!.email,
+        getNormalizedClientIp(req)
+      );
+      return res.status(403).json({ error: 'Forbidden', message: 'You are not authorized to verify this submission payment.' });
+    }
+
+    const { secretKey } = resolveStripeCredentials();
+    if (!secretKey) {
+      return res.status(503).json({
+        error: 'PaymentGatewayNotConfigured',
+        message: 'Stripe secret key is not configured on the server.'
+      });
+    }
+
+    const cleanCs = String(sessionId).trim();
+    if (!cleanCs.startsWith('cs_')) {
+      return res.status(400).json({ error: 'InvalidCheckoutSession', message: 'Invalid Stripe Checkout Session identifier.' });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(cleanCs)}`, {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${secretKey}`
+      },
+      signal: controller.signal
+    }).finally(() => clearTimeout(timer));
+
+    const session: any = await stripeRes.json().catch(() => ({}));
+    if (!stripeRes.ok || !session?.id) {
+      return res.status(402).json({
+        error: 'PaymentVerificationFailed',
+        message: session?.error?.message || 'Unable to verify Stripe Checkout Session.'
+      });
+    }
+
+    if (
+      session.payment_status !== 'paid' ||
+      Number(session.amount_total) < 600 ||
+      String(session.currency || '').toLowerCase() !== 'usd'
+    ) {
+      return res.status(402).json({
+        error: 'PaymentNotSettled',
+        message: `Stripe Checkout status is "${session.payment_status}" with amount_total=${session.amount_total}.`
+      });
+    }
+
+    if (
+      (session.metadata?.submissionId && session.metadata.submissionId !== sub.id) ||
+      (session.metadata?.studentUid && session.metadata.studentUid !== req.user!.id)
+    ) {
+      return res.status(403).json({
+        error: 'PaymentOwnershipMismatch',
+        message: 'Stripe Checkout metadata does not match this submission.'
+      });
+    }
+
+    const txnRef = typeof session.payment_intent === 'string' && session.payment_intent
+      ? session.payment_intent
+      : session.id;
+
+    const payment = dbInstance.recordPayment({
+      submissionId: sub.id,
+      studentUid: req.user!.id,
+      studentName: sub.studentDisplayName || req.user!.name,
+      universityId: sub.universityId,
+      provider: 'STRIPE_CARD',
+      providerTransactionReference: txnRef,
+      amountUsd: Number(session.amount_total) / 100,
+      currency: 'USD',
+      status: 'CONFIRMED',
+      idempotencyKey: `cs_${session.id}`,
+      verifiedAt: new Date().toISOString()
+    });
+
+    sub.paymentStatus = 'PAYMENT_CONFIRMED';
+    sub.paymentReference = txnRef;
+    sub.paymentAmount = payment.amountUsd;
+    sub.updatedAt = new Date().toISOString();
+    const savedSub = dbInstance.saveSubmission(sub);
+
+    if (sub.studentEmail) {
+      const baseUrl = getBaseUrl(req);
+      dbInstance.sendUniversityEmail({
+        universityId: sub.universityId || 'general',
+        eventType: 'PAYMENT_CONFIRMATION',
+        recipient: sub.studentEmail,
+        variables: {
+          student_name: payment.studentName || sub.studentDisplayName,
+          student_email: sub.studentEmail,
+          submission_reference: txnRef,
+          payment_amount: payment.amountUsd.toFixed(2),
+          payment_status: 'CONFIRMED',
+          base_url: baseUrl,
+          continuation_link: `${baseUrl}/university/${sub.universitySlug || 'general'}`
+        },
+        idempotencyKey: `pay_conf_${payment.id}`
+      }).catch((err) => console.error('[CheckoutVerifyEmailTrigger]', err));
+    }
+
+    return res.json({
+      success: true,
+      payment,
+      submission: savedSub,
+      message: `Stripe payment ($${payment.amountUsd.toFixed(2)} USD) confirmed.`
+    });
+  } catch {
+    return res.status(500).json({ error: 'PaymentFailed', message: 'Failed to verify checkout session.' });
+  }
+});
+
 // Cryptographically Signed Stripe Webhook Receiver (Fail-Closed)
 app.post('/api/payments/webhook', (req: any, res: Response) => {
   try {
@@ -3228,11 +3489,11 @@ app.post('/api/payments/webhook', (req: any, res: Response) => {
     const event = req.body || {};
     const eventType = String(event.type || '');
     const obj = event.data?.object || {};
-    const txnRef = obj.id || event.id;
+    const txnRef = (typeof obj.payment_intent === 'string' && obj.payment_intent) || obj.id || event.id;
     const submissionId = obj.metadata?.submissionId;
     const studentUid = obj.metadata?.studentUid;
     const universityId = obj.metadata?.universityId || 'general';
-    const amountCents = Number(obj.amount_received ?? obj.amount ?? 0);
+    const amountCents = Number(obj.amount_received ?? obj.amount_total ?? obj.amount ?? 0);
     const currency = String(obj.currency || 'usd').toLowerCase();
 
     if (!txnRef) {

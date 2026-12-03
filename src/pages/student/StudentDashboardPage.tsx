@@ -21,6 +21,7 @@ import {
   Trash2
 } from 'lucide-react';
 import { University } from '../../types';
+import { createStripeCheckoutSession, verifyStripeCheckoutSession } from '../../lib/payment';
 
 interface StoredDraft {
   id: string;
@@ -60,6 +61,7 @@ export const StudentDashboardPage: React.FC = () => {
   // Billing / Stripe gateway status & guidance modal
   const [isBillingInfoOpen, setIsBillingInfoOpen] = useState(false);
   const [stripeConfigured, setStripeConfigured] = useState<boolean | null>(null);
+  const [payingSubmissionId, setPayingSubmissionId] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -77,6 +79,31 @@ export const StudentDashboardPage: React.FC = () => {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !currentUser) return;
+    const sp = new URLSearchParams(window.location.search);
+    const sessionId = sp.get('stripe_session_id');
+    const submissionId = sp.get('submission_id');
+    const cancelled = sp.get('stripe_cancel');
+
+    if (cancelled === '1') {
+      addToast('Checkout Cancelled', 'Your submission remains saved as Awaiting Payment. You can complete checkout anytime.', 'info');
+      window.history.replaceState({}, '', window.location.pathname);
+      return;
+    }
+
+    if (sessionId && submissionId) {
+      window.history.replaceState({}, '', window.location.pathname);
+      verifyStripeCheckoutSession(submissionId, sessionId)
+        .then((res) => {
+          addToast('Payment Confirmed!', res.message || 'Your $6.00 USD payment is verified.', 'success');
+        })
+        .catch((err: any) => {
+          addToast('Verification Issue', err?.message || 'Could not confirm Stripe payment.', 'error');
+        });
+    }
+  }, [currentUser?.id]);
 
   const formatSafeDate = (raw?: string | null): string => {
     if (!raw) return '—';
@@ -910,17 +937,39 @@ export const StudentDashboardPage: React.FC = () => {
                         </div>
                       </div>
 
-                      {sub.instagramPostUrl && (
-                        <a
-                          href={sub.instagramPostUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="px-3.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 self-end sm:self-center"
-                        >
-                          <Instagram className="w-3.5 h-3.5 text-pink-600" />
-                          <span>View Post</span>
-                        </a>
-                      )}
+                      <div className="flex items-center gap-2 self-end sm:self-center">
+                        {isAwaitingPayment && stripeConfigured && (
+                          <button
+                            type="button"
+                            disabled={payingSubmissionId === sub.id}
+                            onClick={async () => {
+                              setPayingSubmissionId(sub.id);
+                              try {
+                                const session = await createStripeCheckoutSession(sub.id, '/student');
+                                window.location.href = session.checkoutUrl;
+                              } catch (err: any) {
+                                addToast('Checkout Error', err?.message || 'Unable to start Stripe checkout.', 'error');
+                                setPayingSubmissionId(null);
+                              }
+                            }}
+                            className="px-3.5 py-1.5 rounded-xl bg-[#C28B38] hover:bg-[#A97529] disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                          >
+                            <CreditCard className="w-3.5 h-3.5" />
+                            <span>{payingSubmissionId === sub.id ? 'Redirecting...' : 'Complete $6.00 Payment'}</span>
+                          </button>
+                        )}
+                        {sub.instagramPostUrl && (
+                          <a
+                            href={sub.instagramPostUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-3.5 py-1.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <Instagram className="w-3.5 h-3.5 text-pink-600" />
+                            <span>View Post</span>
+                          </a>
+                        )}
+                      </div>
                     </div>
                   );
                 })}

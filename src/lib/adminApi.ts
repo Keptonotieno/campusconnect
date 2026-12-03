@@ -199,10 +199,16 @@ export async function getAdminStatus(): Promise<{ bootstrapped: boolean; adminCo
 
 export async function bootstrapAdmin(email: string, pass: string): Promise<AdminAuthResponse> {
   clearLegacyTokenArtifacts();
-  return adminFetch<AdminAuthResponse>('/api/auth/bootstrap-admin', {
+  const data = await adminFetch<AdminAuthResponse>('/api/auth/bootstrap-admin', {
     method: 'POST',
     body: JSON.stringify({ email: email.trim().toLowerCase(), password: pass })
   });
+  if (data.admin && !data.mfaRequired) {
+    try {
+      localStorage.setItem(USER_KEY, JSON.stringify(data.admin));
+    } catch {}
+  }
+  return data;
 }
 
 export async function loginAdmin(email: string, pass: string): Promise<AdminAuthResponse> {

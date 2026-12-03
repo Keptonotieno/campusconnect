@@ -99,6 +99,7 @@ export const DashboardPage: React.FC = () => {
   const [submittingPost, setSubmittingPost] = useState(false);
   const [queueFilter, setQueueFilter] = useState<'ALL' | 'SCHEDULED' | 'DRAFT' | 'PUBLISHED' | 'FAILED'>('ALL');
   const [busyPostId, setBusyPostId] = useState<string | null>(null);
+  const [uploadedVideoUrls, setUploadedVideoUrls] = useState<Set<string>>(() => new Set());
 
   const filteredUniversities = useMemo(() => {
     if (!schoolSearchQuery.trim()) return universities;
@@ -146,6 +147,14 @@ export const DashboardPage: React.FC = () => {
     setIsComposerOpen(true);
   };
 
+  const toLocalDateTimeInput = (iso?: string): string => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
   const openEditPostComposer = (post: InstagramPost) => {
     setEditingPostId(post.id);
     setPostAccountId(post.accountId);
@@ -154,7 +163,7 @@ export const DashboardPage: React.FC = () => {
     setPostMediaUrlInput('');
     setPostCaption(post.caption || '');
     setPostHashtags(post.hashtags || '');
-    setPostScheduledFor(post.scheduledFor ? post.scheduledFor.slice(0, 16) : '');
+    setPostScheduledFor(toLocalDateTimeInput(post.scheduledFor));
     setIsComposerOpen(true);
   };
 
@@ -171,6 +180,13 @@ export const DashboardPage: React.FC = () => {
           reader.readAsDataURL(file);
         });
         const uploaded = await uploadMediaFile(dataUrl);
+        if (uploaded.mediaKind === 'VIDEO') {
+          setUploadedVideoUrls(prev => {
+            const next = new Set(prev);
+            next.add(uploaded.url);
+            return next;
+          });
+        }
         setPostMediaUrls(prev => {
           const next = [...prev, uploaded.url];
           if (next.length > 1) setPostMediaType('CAROUSEL');
@@ -756,7 +772,7 @@ export const DashboardPage: React.FC = () => {
 
                     {post.mediaUrls?.[0] && (
                       <div className="aspect-video rounded-xl overflow-hidden bg-slate-900 border border-slate-200 relative">
-                        {/\.mp4(\?|$)/i.test(post.mediaUrls[0]) ? (
+                        {post.mediaType === 'VIDEO' || post.mediaType === 'REELS' || /\.mp4(\?|$)/i.test(post.mediaUrls[0]) || uploadedVideoUrls.has(post.mediaUrls[0]) ? (
                           <video src={post.mediaUrls[0]} className="w-full h-full object-cover" muted />
                         ) : (
                           <img src={post.mediaUrls[0]} alt="Post media" className="w-full h-full object-cover" />
@@ -957,7 +973,7 @@ export const DashboardPage: React.FC = () => {
                 <div className="flex flex-wrap gap-2 pt-1">
                   {postMediaUrls.map((url, idx) => (
                     <div key={idx} className="relative w-20 h-20 rounded-xl overflow-hidden border border-slate-200 bg-slate-900">
-                      {/\.mp4(\?|$)/i.test(url) ? (
+                      {/\.mp4(\?|$)/i.test(url) || uploadedVideoUrls.has(url) || (postMediaUrls.length === 1 && (postMediaType === 'VIDEO' || postMediaType === 'REELS')) ? (
                         <video src={url} className="w-full h-full object-cover" muted />
                       ) : (
                         <img src={url} alt={`Media ${idx + 1}`} className="w-full h-full object-cover" />

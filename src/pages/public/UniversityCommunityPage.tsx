@@ -34,8 +34,8 @@ import { generateWatermarkedDerivative } from '../../lib/watermark';
 import {
   FEATURED_POST_PRICE_USD,
   fetchPaymentGatewayConfig,
-  createStripePaymentIntent,
-  processSubmissionPayment
+  createStripeCheckoutSession,
+  verifyStripeCheckoutSession
 } from '../../lib/payment';
 import { Footer } from '../../components/layout/Footer';
 import { CampusEmblemBadge } from '../../components/common/CampusEmblemBadge';
@@ -120,10 +120,12 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
 
   // Step 3 Payment Details
   const [cardName, setCardName] = useState(currentUser?.name || '');
-  const [cardNumber, setCardNumber] = useState('');
-  const [cardExpiry, setCardExpiry] = useState('');
-  const [cardCvc, setCardCvc] = useState('');
-  const [cardZip, setCardZip] = useState('');
+
+  useEffect(() => {
+    if (currentUser?.name && !cardName) {
+      setCardName(currentUser.name);
+    }
+  }, [currentUser?.name]);
 
   // Legal Consent Checkboxes
   const [consentPost, setConsentPost] = useState(false);
@@ -152,6 +154,46 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
   }, []);
 
   useEffect(() => {
+    if (typeof window === 'undefined' || !currentUser) return;
+    const sp = new URLSearchParams(window.location.search);
+    const sessionId = sp.get('stripe_session_id');
+    const submissionId = sp.get('submission_id');
+    const cancelled = sp.get('stripe_cancel');
+
+    if (cancelled === '1') {
+      addToast('Checkout Cancelled', 'Your submission is saved as Awaiting Payment. You can finish payment anytime from your dashboard.', 'info');
+      window.history.replaceState({}, '', window.location.pathname);
+      return;
+    }
+
+    if (sessionId && submissionId) {
+      window.history.replaceState({}, '', window.location.pathname);
+      setPageView('BUILDER');
+      setIsProcessingPayment(true);
+      verifyStripeCheckoutSession(submissionId, sessionId)
+        .then((res) => {
+          if (res.submission) addSubmission(res.submission);
+          setCompletedPaymentRef(res.paymentRecord.providerTransactionReference);
+          setCompletedPaymentStatus('PAYMENT_CONFIRMED');
+          setBuilderStep('SUCCESS');
+          setSavedDraftForCampus(null);
+          setShowDraftBanner(false);
+          try {
+            localStorage.removeItem(`campusconnect_draft_${university.slug}`);
+            localStorage.removeItem('campusconnect_active_draft');
+          } catch {}
+          addToast('Payment Confirmed!', res.message || 'Your $6.00 USD payment is verified.', 'success');
+        })
+        .catch((err: any) => {
+          addToast('Payment Verification Issue', err?.message || 'Could not confirm Stripe Checkout session.', 'error');
+        })
+        .finally(() => {
+          setIsProcessingPayment(false);
+        });
+    }
+  }, [currentUser?.id, university.slug]);
+
+  useEffect(() => {
     if (!confirmDiscardDraft) return;
     const timer = window.setTimeout(() => setConfirmDiscardDraft(false), 4000);
     return () => window.clearTimeout(timer);
@@ -163,10 +205,9 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
   const tagline = university?.tagline || `${university?.name || 'University'} forever.`;
   const classYear = university?.classYear || '2031';
 
-  // Check if a post was promoted via Stripe payment integration ($6 feature)
+  // Check if a post was promoted via verified Stripe payment ($6 feature)
   const isStripePromoted = (s: FeaturedSubmission) => {
-    return s.paymentStatus === 'PAYMENT_CONFIRMED' || 
-           s.paymentAmount === 6 ||
+    return s.paymentStatus === 'PAYMENT_CONFIRMED' ||
            (typeof s.paymentReference === 'string' && s.paymentReference.length > 0);
   };
 
@@ -601,28 +642,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
       return;
     }
 
-    const isStripeLive = stripeConfigured !== false;
-    if (isStripeLive) {
-      // Validate UI formatting only; never transmit raw card PAN/CVC to application backend
-      const cleanCard = cardNumber.replace(/\D/g, '');
-      if (cleanCard.length < 15 || cleanCard.length > 16) {
-        addToast('Invalid Card Number', 'Please enter a valid 15 or 16-digit card number.', 'error');
-        return;
-      }
-
-      const expiryMatch = cardExpiry.trim().match(/^(0[1-9]|1[0-2])\/([0-9]{2})$/);
-      if (!expiryMatch) {
-        addToast('Invalid Expiration Date', 'Please enter expiration date as MM/YY.', 'error');
-        return;
-      }
-
-      const cleanCvc = cardCvc.replace(/\D/g, '');
-      if (cleanCvc.length < 3 || cleanCvc.length > 4) {
-        addToast('Invalid CVC', 'Please enter a 3 or 4-digit security code.', 'error');
-        return;
-      }
-    }
-
+    const isStripeLive = stripeConfigured === true;
     setIsProcessingPayment(true);
 
     try {
@@ -697,41 +717,15 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
           localStorage.removeItem('campusconnect_active_draft');
         } catch {}
         addToast('Submission Saved', 'Your watermarked post is saved as Awaiting Payment until Stripe live checkout is activated on hosting.', 'success');
+        setIsProcessingPayment(false);
         return;
       }
 
-      // 4. Initialize Stripe PaymentIntent on server & verify settlement
-      const intentRes = await createStripePaymentIntent(savedSub.id, `pi_req_${savedSub.id}`);
-      const verification = await processSubmissionPayment({
-        submissionId: savedSub.id,
-        studentUid: currentUser.id,
-        studentName: savedSub.studentDisplayName,
-        universityId: university.id,
-        provider: 'STRIPE_CARD',
-        paymentIntentId: intentRes.paymentIntentId,
-        idempotencyKey: `idem_${savedSub.id}_${intentRes.paymentIntentId}`
-      });
-
-      const confirmedSub: FeaturedSubmission = {
-        ...savedSub,
-        paymentStatus: 'PAYMENT_CONFIRMED',
-        paymentReference: verification.paymentRecord.providerTransactionReference
-      };
-      addSubmission(confirmedSub);
-
-      setCompletedPaymentRef(verification.paymentRecord.providerTransactionReference);
-      setCompletedPaymentStatus('PAYMENT_CONFIRMED');
-      setBuilderStep('SUCCESS');
-      setSavedDraftForCampus(null);
-      setShowDraftBanner(false);
-      try {
-        localStorage.removeItem(`campusconnect_draft_${university.slug}`);
-        localStorage.removeItem('campusconnect_active_draft');
-      } catch {}
-      addToast('Payment Confirmed!', `Your payment ($6.00 USD) is verified. Post submitted for administrator review.`, 'success');
+      // 4. Create Stripe Hosted Checkout Session & redirect student cleanly
+      const session = await createStripeCheckoutSession(savedSub.id, `/submit/${university.slug}`);
+      window.location.href = session.checkoutUrl;
     } catch (err: any) {
       addToast('Payment Error', err.message || 'Payment could not be completed.', 'error');
-    } finally {
       setIsProcessingPayment(false);
     }
   };
@@ -1798,12 +1792,11 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
 
                   <form onSubmit={handleStripePayment} className="space-y-4">
                     
-                    {stripeConfigured !== false && (
-                      <>
-                        {/* Cardholder name */}
+                    {stripeConfigured === true && (
+                      <div className="space-y-3">
                         <div>
                           <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                            Cardholder Full Name
+                            Name for Spotlight Post
                           </label>
                           <input 
                             type="text"
@@ -1814,81 +1807,13 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                             className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-medium"
                           />
                         </div>
-
-                        {/* Card number */}
-                        <div>
-                          <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                            Card Number
-                          </label>
-                          <div className="relative">
-                            <input 
-                              type="text"
-                              required
-                              maxLength={19}
-                              value={cardNumber}
-                              onChange={(e) => {
-                                const v = e.target.value.replace(/\D/g, '').replace(/(.{4})/g, '$1 ').trim();
-                                setCardNumber(v);
-                              }}
-                              placeholder="4242 •••• •••• 4242"
-                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl pl-4 pr-11 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono tracking-wider font-medium"
-                            />
-                            <CreditCard className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          </div>
+                        <div className="p-3.5 rounded-2xl bg-blue-50/60 border border-blue-200/70 text-[11px] text-slate-700 leading-relaxed flex items-start gap-2">
+                          <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                          <span>
+                            You will be redirected to Stripe&apos;s encrypted checkout page to complete your one-time <strong>$6.00 USD</strong> payment via Card, Apple Pay, or Google Pay.
+                          </span>
                         </div>
-
-                        {/* Expiry, CVC, ZIP */}
-                        <div className="grid grid-cols-3 gap-3">
-                          <div>
-                            <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                              Expires
-                            </label>
-                            <input 
-                              type="text"
-                              required
-                              maxLength={5}
-                              value={cardExpiry}
-                              onChange={(e) => {
-                                let v = e.target.value.replace(/\D/g, '');
-                                if (v.length > 2) v = v.substring(0, 2) + '/' + v.substring(2, 4);
-                                setCardExpiry(v);
-                              }}
-                              placeholder="MM/YY"
-                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center font-medium"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                              CVC / CVV
-                            </label>
-                            <input 
-                              type="password"
-                              required
-                              maxLength={4}
-                              value={cardCvc}
-                              onChange={(e) => setCardCvc(e.target.value.replace(/\D/g, ''))}
-                              placeholder="•••"
-                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center tracking-widest font-medium"
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                              ZIP / Postal
-                            </label>
-                            <input 
-                              type="text"
-                              required
-                              maxLength={10}
-                              value={cardZip}
-                              onChange={(e) => setCardZip(e.target.value)}
-                              placeholder="41017"
-                              className="w-full bg-slate-50 hover:bg-slate-50/80 focus:bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15 transition-all font-mono text-center font-medium"
-                            />
-                          </div>
-                        </div>
-                      </>
+                      </div>
                     )}
 
                     {/* Legal Consent Checkboxes Container */}
@@ -1946,12 +1871,12 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                         {isProcessingPayment ? (
                           <>
                             <div className="w-4 h-4 border-2 border-white border-t-transparent animate-spin rounded-full" />
-                            <span>{stripeConfigured === false ? 'Saving Submission...' : 'Authorizing $6.00 USD via Stripe...'}</span>
+                            <span>{stripeConfigured !== true ? 'Saving Submission...' : 'Opening Stripe Checkout ($6.00 USD)...'}</span>
                           </>
                         ) : (
                           <>
                             <Lock className="w-4 h-4" />
-                            <span>{stripeConfigured === false ? 'Save Submission (Awaiting Payment)' : 'Pay $6.00 USD via Stripe & Submit Post'}</span>
+                            <span>{stripeConfigured !== true ? 'Save Submission (Awaiting Payment)' : 'Continue to Stripe ($6.00 USD) & Submit'}</span>
                             <ArrowRight className="w-3.5 h-3.5" />
                           </>
                         )}
