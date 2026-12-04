@@ -1003,16 +1003,18 @@ export const findUniversityBySlug = (slug: string): University | undefined => {
   const noSpecial = normalized.replace(/[^a-z0-9]/g, '');
   const noDashes = normalized.replace(/[-_]/g, '');
 
+  if (!normalized && !noSpecial) return undefined;
+
   // 1. Alias lookup
   if (SLUG_ALIASES[normalized]) {
     const aliasMatch = VERIFIED_UNIVERSITIES.find(u => u.slug.toLowerCase() === SLUG_ALIASES[normalized]);
     if (aliasMatch) return aliasMatch;
   }
-  if (SLUG_ALIASES[noSpecial]) {
+  if (noSpecial && SLUG_ALIASES[noSpecial]) {
     const aliasMatch = VERIFIED_UNIVERSITIES.find(u => u.slug.toLowerCase() === SLUG_ALIASES[noSpecial]);
     if (aliasMatch) return aliasMatch;
   }
-  if (SLUG_ALIASES[noDashes]) {
+  if (noDashes && SLUG_ALIASES[noDashes]) {
     const aliasMatch = VERIFIED_UNIVERSITIES.find(u => u.slug.toLowerCase() === SLUG_ALIASES[noDashes]);
     if (aliasMatch) return aliasMatch;
   }
@@ -1020,14 +1022,14 @@ export const findUniversityBySlug = (slug: string): University | undefined => {
   // 2. Exact match on slug, id, or normalized name
   const found = VERIFIED_UNIVERSITIES.find(
     u => u.slug.toLowerCase() === normalized || 
-         u.slug.toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial ||
+         (noSpecial.length > 0 && u.slug.toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial) ||
          u.id.toLowerCase() === normalized ||
          u.id.replace('uni_', '').toLowerCase() === normalized ||
-         u.id.replace('uni_', '').toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial ||
+         (noSpecial.length > 0 && u.id.replace('uni_', '').toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial) ||
          u.name.toLowerCase() === normalized ||
-         u.name.toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial ||
+         (noSpecial.length > 0 && u.name.toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial) ||
          u.instagramHandle.toLowerCase().replace('@', '') === normalized ||
-         u.instagramHandle.toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial
+         (noSpecial.length > 0 && u.instagramHandle.toLowerCase().replace(/[^a-z0-9]/g, '') === noSpecial)
   );
   if (found) return found;
 
@@ -1041,15 +1043,17 @@ export const findUniversityBySlug = (slug: string): University | undefined => {
     if (keywordMatch) return keywordMatch;
   }
 
-  // 4. Partial match on name or slug
-  const partial = VERIFIED_UNIVERSITIES.find(u => 
-    normalized.includes(u.slug.toLowerCase()) || 
-    u.slug.toLowerCase().includes(normalized) ||
-    u.slug.toLowerCase().replace(/[^a-z0-9]/g, '').includes(noSpecial) ||
-    u.name.toLowerCase().includes(normalized) ||
-    u.instagramHandle.toLowerCase().replace('@', '').includes(normalized)
-  );
-  if (partial) return partial;
+  // 4. Partial match on name or slug (only for meaningful queries >= 2 chars)
+  if (noSpecial.length >= 2) {
+    const partial = VERIFIED_UNIVERSITIES.find(u => 
+      normalized.includes(u.slug.toLowerCase()) || 
+      u.slug.toLowerCase().includes(normalized) ||
+      u.slug.toLowerCase().replace(/[^a-z0-9]/g, '').includes(noSpecial) ||
+      u.name.toLowerCase().includes(normalized) ||
+      u.instagramHandle.toLowerCase().replace('@', '').includes(normalized)
+    );
+    if (partial) return partial;
+  }
 
   return undefined;
 };

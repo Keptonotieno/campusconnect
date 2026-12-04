@@ -75,6 +75,16 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
     return 'LANDING';
   });
 
+  useEffect(() => {
+    if (initialView) {
+      setPageView(initialView);
+    } else if (typeof window !== 'undefined' && window.location.pathname.startsWith('/submit/')) {
+      setPageView('BUILDER');
+    } else {
+      setPageView('LANDING');
+    }
+  }, [initialView, university?.slug]);
+
   // Builder multi-step state: 1 (Upload/Profile) -> 2 (Details) -> 3 (Preview & Pay) -> 'SUCCESS'
   const [builderStep, setBuilderStep] = useState<1 | 2 | 3 | 'SUCCESS'>(1);
   const [isSavingTransition, setIsSavingTransition] = useState(false);
@@ -200,11 +210,15 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
     return () => window.clearTimeout(timer);
   }, [confirmDiscardDraft]);
 
-  // Primary brand colors for this specific university
+  // Primary brand colors & safe normalized strings for this specific university
   const primaryColor = university?.primaryColor || '#004B87';
   const accentColor = university?.accentColor || '#0284C7';
-  const tagline = university?.tagline || `${university?.name || 'University'} forever.`;
-  const classYear = university?.classYear || '2031';
+  const safeUniName = String(university?.name || university?.slug || 'Campus Community');
+  const rawUniHandle = String(university?.instagramHandle || university?.slug || 'campusconnect').trim();
+  const safeUniHandle = rawUniHandle.startsWith('@') ? rawUniHandle : `@${rawUniHandle}`;
+  const safeUniBareHandle = safeUniHandle.replace(/^@+/, '');
+  const tagline = university?.tagline || `${safeUniName} forever.`;
+  const classYear = String(university?.classYear || '2031');
 
   // Check if a post was promoted via verified Stripe payment ($6 feature)
   const isStripePromoted = (s: FeaturedSubmission) => {
@@ -664,13 +678,13 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
 
       // 2. Format complete post caption
       const captionLines = [
-        `✨ Meet @${cleanHandle} joining ${university.name} Class of ${classYearInput}!`,
+        `✨ Meet @${cleanHandle} joining ${safeUniName} Class of ${classYearInput}!`,
         selectedMajor ? `🎓 Major: ${selectedMajor}` : null,
         semesterInput ? `📅 Semester: ${semesterInput}` : null,
         snapchatHandle ? `👻 Snapchat: @${snapchatHandle.replace(/^@/, '')}` : null,
         tiktokHandle ? `🎵 TikTok: @${tiktokHandle.replace(/^@/, '')}` : null,
         bioText.trim() ? `💬 "${bioText.trim()}"` : null,
-        `#${university.name.replace(/[^a-zA-Z0-9]/g, '')} #ClassOf${classYearInput} #CampusConnect`
+        `#${safeUniName.replace(/[^a-zA-Z0-9]/g, '')} #ClassOf${classYearInput} #CampusConnect`
       ].filter(Boolean).join('\n\n');
 
       const submissionId = 'sub_' + Math.random().toString(36).substring(2, 11);
@@ -1255,7 +1269,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                           className="w-7 h-7 rounded-full object-cover border border-slate-200 bg-white" 
                         />
                         <div className="leading-tight">
-                          <div className="font-bold text-xs text-slate-950">{university.instagramHandle.replace('@', '')}</div>
+                          <div className="font-bold text-xs text-slate-950">{safeUniBareHandle}</div>
                           <div className="text-[10px] text-slate-400">Featured</div>
                         </div>
                       </div>
@@ -1303,7 +1317,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                         Liked by your future classmates
                       </div>
                       <div className="text-slate-700 text-[11px] leading-snug">
-                        <strong className="text-slate-900">{university.instagramHandle.replace('@', '')}</strong>{' '}
+                        <strong className="text-slate-900">{safeUniBareHandle}</strong>{' '}
                         Meet @{instagramHandle.trim().replace(/^@/, '') || 'yourhandle'} 👇
                       </div>
                       <div className="text-[10px] text-slate-400 italic">
@@ -1655,7 +1669,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                         className="w-8 h-8 rounded-full object-cover border border-slate-200 bg-white" 
                       />
                       <div>
-                        <div className="font-extrabold text-xs text-slate-950">{university.instagramHandle.replace('@', '')}</div>
+                        <div className="font-extrabold text-xs text-slate-950">{safeUniBareHandle}</div>
                         <div className="text-[10px] text-slate-400">Official Student Feature</div>
                       </div>
                     </div>
@@ -1718,7 +1732,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                       </div>
                     )}
                     <div className="text-[11px] text-blue-600 font-mono">
-                      #{university.name.replace(/[^a-zA-Z0-9]/g, '')} #ClassOf{classYearInput} #CampusConnect #Freshers
+                      #{safeUniName.replace(/[^a-zA-Z0-9]/g, '')} #ClassOf{classYearInput} #CampusConnect #Freshers
                     </div>
                   </div>
 
@@ -2425,7 +2439,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                       <CampusEmblemBadge university={university} size="sm" />
                       <div className="leading-tight text-left">
                         <div className="text-xs font-bold text-slate-950 truncate max-w-[170px]">
-                          {university.instagramHandle.replace(/^@/, '')}
+                          {safeUniBareHandle}
                         </div>
                         <div className="text-[10px] text-slate-400">Featured</div>
                       </div>
@@ -2475,7 +2489,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
 
                     {/* Bottom strip with campus handle */}
                     <div className="relative z-10 py-1 px-3 rounded-lg bg-black/40 backdrop-blur-xs text-[10px] font-mono text-white/90 truncate">
-                      @{university.instagramHandle.replace(/^@/, '')}
+                      @{safeUniBareHandle}
                     </div>
 
                     {/* Floating Pill Left: Live in 24-48h */}
@@ -2516,7 +2530,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                       Liked by your future classmates
                     </div>
                     <div className="text-slate-700 text-[11px] leading-snug">
-                      <strong className="text-slate-950">{university.instagramHandle.replace(/^@/, '')}</strong> Meet @you 🎓 Say hi to your newest classmate 👋
+                      <strong className="text-slate-950">{safeUniBareHandle}</strong> Meet @you 🎓 Say hi to your newest classmate 👋
                     </div>
                     <div className="text-[9px] text-slate-400 font-bold uppercase tracking-wider pt-0.5">
                       JUST NOW
@@ -2976,7 +2990,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                           </a>
                         ) : (
                           <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full border border-emerald-200">
-                            Queued for @{university.instagramHandle.replace(/^@/, '')}
+                            Queued for @{safeUniBareHandle}
                           </span>
                         )}
                       </div>
@@ -3177,7 +3191,7 @@ export const UniversityCommunityPage: React.FC<UniversityCommunityPageProps> = (
                     }}
                   >
                     <div className="w-full h-full rounded-full bg-white flex items-center justify-center text-[7px] font-bold text-slate-900 font-mono">
-                      '{otherUni.classYear?.slice(-2) || '31'}
+                      '{String(otherUni.classYear || '2031').slice(-2)}
                     </div>
                   </div>
                   <span className="text-[10px] font-mono text-slate-500 truncate">

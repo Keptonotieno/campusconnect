@@ -515,16 +515,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const directSnap = await getDoc(doc(db, 'universities', clean));
         if (directSnap.exists()) {
-          const uni = { ...directSnap.data(), id: directSnap.id, slug: (directSnap.data() as any).slug || directSnap.id } as University;
-          addOrUpdateCampus(uni);
-          return uni;
+          const uni = normalizeCampus({
+            ...directSnap.data(),
+            id: directSnap.id,
+            slug: (directSnap.data() as any).slug || directSnap.id
+          });
+          if (uni) {
+            addOrUpdateCampus(uni);
+            return uni;
+          }
         }
         if (prefixedDocId && prefixedDocId !== clean) {
           const directSnapPrefixed = await getDoc(doc(db, 'universities', prefixedDocId));
           if (directSnapPrefixed.exists()) {
-            const uni = { ...directSnapPrefixed.data(), id: directSnapPrefixed.id, slug: (directSnapPrefixed.data() as any).slug || directSnapPrefixed.id } as University;
-            addOrUpdateCampus(uni);
-            return uni;
+            const uni = normalizeCampus({
+              ...directSnapPrefixed.data(),
+              id: directSnapPrefixed.id,
+              slug: (directSnapPrefixed.data() as any).slug || directSnapPrefixed.id
+            });
+            if (uni) {
+              addOrUpdateCampus(uni);
+              return uni;
+            }
           }
         }
       } catch (fsErr) {
@@ -540,15 +552,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (res.ok) {
         const data = await res.json();
         if (data.campus) {
-          addOrUpdateCampus(data.campus);
-          return data.campus;
+          const uni = normalizeCampus(data.campus);
+          if (uni) {
+            addOrUpdateCampus(uni);
+            return uni;
+          }
         }
       }
     } catch (err) {
       console.warn(`Could not remote-fetch campus for slug "${slug}":`, err);
     }
     return undefined;
-  }, [getUniversityBySlug, addOrUpdateCampus]);
+  }, [getUniversityBySlug, addOrUpdateCampus, normalizeCampus]);
 
   // Detect and preserve university context from Instagram link, URL path, redirect target, or prior selection
   useEffect(() => {

@@ -1476,5 +1476,45 @@ test('CampusConnect End-to-End Platform Audit Suite', async t => {
       else process.env.RESEND_WEBHOOK_SECRET = prevResendWebhook;
     }
   });
+
+  await t.test('15. University route slug integrity & single-React Vite bundle verification', async () => {
+    const { VERIFIED_UNIVERSITIES, findUniversityBySlug } = await import('../src/data/universities');
+
+    // Every verified university must resolve cleanly via slug without runtime errors or empty required fields
+    assert.ok(VERIFIED_UNIVERSITIES.length >= 25);
+    for (const uni of VERIFIED_UNIVERSITIES) {
+      assert.ok(uni.id && uni.slug && uni.name, `University missing core fields: ${JSON.stringify(uni)}`);
+      assert.ok(uni.instagramHandle && uni.instagramHandle.startsWith('@'), `University missing @handle: ${uni.slug}`);
+      const resolved = findUniversityBySlug(uni.slug);
+      assert.ok(resolved, `Failed to resolve university slug: ${uni.slug}`);
+      assert.equal(resolved.slug, uni.slug);
+    }
+
+    // Symbol-only or malformed slugs must never falsely match a random university
+    assert.equal(findUniversityBySlug('---'), undefined);
+    assert.equal(findUniversityBySlug('@'), undefined);
+    assert.equal(findUniversityBySlug('!!!'), undefined);
+    assert.equal(findUniversityBySlug('a'), undefined);
+
+    // Vite config & built bundle must keep a single deduplicated React runtime chunk
+    const viteConfigSrc = fs.readFileSync(path.resolve(process.cwd(), 'vite.config.ts'), 'utf8');
+    assert.ok(viteConfigSrc.includes("dedupe: ['react', 'react-dom'"));
+    assert.ok(viteConfigSrc.includes('optimizeDeps'));
+
+    const distAssetsDir = path.resolve(process.cwd(), 'dist', 'assets');
+    if (fs.existsSync(distAssetsDir)) {
+      const jsChunks = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith('.js'));
+      const chunksWithReactInternals = jsChunks.filter((f) =>
+        fs.readFileSync(path.join(distAssetsDir, f), 'utf8').includes('__CLIENT_INTERNALS')
+      );
+      assert.equal(
+        chunksWithReactInternals.length,
+        1,
+        `Expected React internals in exactly 1 bundle chunk, found: ${chunksWithReactInternals.join(', ')}`
+      );
+      assert.ok(chunksWithReactInternals[0].startsWith('vendor-react-'));
+    }
+  });
 });
+
 

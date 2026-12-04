@@ -41,12 +41,12 @@ export const CampusesDirectoryPage: React.FC = () => {
 
       const noSpecialQ = q.replace(/[^a-z0-9]/g, '');
       const keywords = q.split(/[\s-_]+/).filter(w => w.length > 2 && w !== 'university' && w !== 'college' && w !== 'the');
-      const uText = `${u.name} ${u.slug} ${u.instagramHandle} ${u.location || ''} ${u.tagline || ''}`.toLowerCase();
+      const uText = `${u.name || ''} ${u.slug || ''} ${u.instagramHandle || ''} ${u.location || ''} ${u.tagline || ''}`.toLowerCase();
       const uNoSpecial = uText.replace(/[^a-z0-9]/g, '');
 
       const matchesSearch = 
         uText.includes(q) ||
-        uNoSpecial.includes(noSpecialQ) ||
+        (noSpecialQ.length > 0 && uNoSpecial.includes(noSpecialQ)) ||
         (keywords.length > 0 && keywords.every(kw => uText.includes(kw)));
 
       const matchesState = selectedState === 'ALL' || (u.location && u.location.includes(selectedState));
@@ -170,11 +170,11 @@ export const CampusesDirectoryPage: React.FC = () => {
             {filteredCampuses.filter(Boolean).map((campus) => {
               const primaryColor = campus?.primaryColor || '#004B87';
               const accentColor = campus?.accentColor || '#0284C7';
-              const classYear = campus?.classYear || '2031';
+              const classYear = String(campus?.classYear || '2031');
 
               return (
                 <div
-                  key={campus.id}
+                  key={campus.id || campus.slug}
                   className="bg-white rounded-3xl border border-slate-200/90 shadow-2xs hover:shadow-md hover:border-slate-300 transition-all flex flex-col justify-between overflow-hidden group"
                 >
                   {/* Top Color Accent Strip */}

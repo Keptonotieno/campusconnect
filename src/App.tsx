@@ -101,6 +101,9 @@ const AppContent: React.FC = () => {
     const sanitizeSlug = (val: string | null | undefined): string | null => {
       if (!val) return null;
       let s = val.trim();
+      try {
+        s = decodeURIComponent(s);
+      } catch {}
       if (s.includes('/ig/')) {
         s = s.split('/ig/')[1];
       } else if (s.includes('/u/')) {
@@ -224,12 +227,18 @@ const AppContent: React.FC = () => {
       return (
         <div className="min-h-screen bg-white text-slate-900 flex flex-col antialiased font-sans">
           <main className="flex-1">
-            <Suspense fallback={<PageLoader />}>
-              <UniversityCommunityPage
-                university={activeCampus}
-                initialView={currentRoute.startsWith('/submit/') ? 'BUILDER' : undefined}
-              />
-            </Suspense>
+            <ErrorBoundary
+              key={`eb-${activeCampus.id || activeCampus.slug}`}
+              fallbackTitle={`${activeCampus.name || 'Campus'} Portal Recovery`}
+            >
+              <Suspense fallback={<PageLoader />}>
+                <UniversityCommunityPage
+                  key={activeCampus.id || activeCampus.slug}
+                  university={activeCampus}
+                  initialView={currentRoute.startsWith('/submit/') ? 'BUILDER' : undefined}
+                />
+              </Suspense>
+            </ErrorBoundary>
           </main>
           <ToastContainer />
           <SupportWidget />
@@ -464,9 +473,11 @@ const AppContent: React.FC = () => {
       )}
 
       <main className="flex-1">
-        <Suspense fallback={<PageLoader />}>
-          <PublicComponent />
-        </Suspense>
+        <ErrorBoundary key={`eb-${pathOnly}`} fallbackTitle="CampusConnect Recovery">
+          <Suspense fallback={<PageLoader />}>
+            <PublicComponent />
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
       {!isAuthOrStaticPage && (

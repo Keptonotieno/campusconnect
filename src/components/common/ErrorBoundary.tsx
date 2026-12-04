@@ -26,6 +26,29 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('ErrorBoundary caught an unhandled exception:', error, errorInfo);
+    const msg = String(error?.message || error || '');
+    const isStaleChunkOrModuleMismatch =
+      msg.includes("reading 'useState'") ||
+      msg.includes("reading 'useEffect'") ||
+      msg.includes("reading 'useContext'") ||
+      msg.includes('Failed to fetch dynamically imported module') ||
+      msg.includes('Importing a module script failed') ||
+      msg.includes('error loading dynamically imported module');
+
+    if (isStaleChunkOrModuleMismatch && typeof window !== 'undefined') {
+      try {
+        const lastReload = Number(sessionStorage.getItem('cc_chunk_reload_at') || '0');
+        const now = Date.now();
+        if (!lastReload || now - lastReload > 15000) {
+          sessionStorage.setItem('cc_chunk_reload_at', String(now));
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Ignore sessionStorage errors and fall through to recovery UI
+      }
+    }
+
     this.setState({ error, errorInfo });
   }
 
@@ -45,6 +68,7 @@ export class ErrorBoundary extends Component<Props, State> {
           }
         }
       }
+      sessionStorage.removeItem('cc_chunk_reload_at');
     } catch {
       try { localStorage.removeItem('campusconnect_campuses'); } catch {}
     }

@@ -10,6 +10,17 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(import.meta.dirname || process.cwd(), '.'),
       },
+      dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+      ],
     },
     build: {
       chunkSizeWarningLimit: 600,
@@ -17,10 +28,12 @@ export default defineConfig(() => {
         output: {
           manualChunks(id) {
             if (id.includes('node_modules')) {
-              if (id.includes('firebase')) return 'vendor-firebase';
-              if (id.includes('lucide-react')) return 'vendor-icons';
-              if (id.includes('motion') || id.includes('framer-motion')) return 'vendor-motion';
-              if (id.includes('react')) return 'vendor-react';
+              if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+                return 'vendor-react';
+              }
+              if (/[\\/]node_modules[\\/]@?firebase[\\/]/.test(id)) {
+                return 'vendor-firebase';
+              }
             }
           },
         },
