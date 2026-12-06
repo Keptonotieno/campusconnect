@@ -16,7 +16,7 @@ import {
 import { VERIFIED_UNIVERSITIES, findUniversityBySlug, findUniversityById } from '../data/universities';
 import { processSubmissionPayment } from '../lib/payment';
 import { checkAdminSession } from '../lib/adminApi';
-import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 
 export interface ToastMessage {
@@ -329,7 +329,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // Synchronize dynamic campuses with Firestore
     const unsub = onSnapshot(
-      query(collection(db, 'universities'), where('communityEnabled', '==', true)),
+      query(collection(db, 'universities'), where('communityEnabled', '==', true), limit(200)),
       (snap) => {
         const firestoreList: University[] = [];
         snap.forEach((docSnap) => {
@@ -985,9 +985,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     fetch('/api/users/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
     setIsAuthenticated(false);
     setCurrentUser(null);
+    setBusinessNameOverride('');
     setAccounts([]);
+    setPosts([]);
+    setComments([]);
+    setConversations([]);
+    setPreferences(null);
+    setSelectedAccountId('all');
+    setSelectedConversationId(null);
     setNotifications([]);
+    setPayments([]);
+    setAuditLogs([]);
     clearAllStudentDrafts();
+    void syncSubmissionsFromServer(false);
     try {
       localStorage.removeItem('campusconnect_auth');
       localStorage.removeItem('campusconnect_user');
@@ -2093,6 +2103,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     selectedAccountId,
     isOAuthModalOpen,
     preferences,
+    businessNameOverride,
     clearCampusDraft,
     clearAllStudentDrafts
   ]);

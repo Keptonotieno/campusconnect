@@ -47,6 +47,7 @@ export const DashboardPage: React.FC = () => {
     mySubmissions,
     notifications,
     universities,
+    preferences,
     addToast
   } = useApp();
 
@@ -548,7 +549,8 @@ export const DashboardPage: React.FC = () => {
         <div className="lg:col-span-4 space-y-5">
           {(() => {
             const hasPublished = posts.some(p => p.status === 'PUBLISHED') || mySubmissions.length > 0;
-            const stepsDone = 1 + (isConnected ? 1 : 0) + (hasPublished ? 1 : 0);
+            const alertsConfigured = Boolean(preferences?.updatedAt);
+            const stepsDone = 1 + (isConnected ? 1 : 0) + (hasPublished ? 1 : 0) + (alertsConfigured ? 1 : 0);
             const dashOffset = 125.6 * (1 - stepsDone / 4);
             return (
               <div className="bg-white rounded-3xl p-6 sm:p-7 border border-slate-200/90 shadow-2xs space-y-5">
@@ -632,8 +634,14 @@ export const DashboardPage: React.FC = () => {
                     className="w-full flex items-center justify-between text-xs sm:text-sm text-slate-800 font-medium hover:text-blue-600 cursor-pointer transition-colors group text-left"
                   >
                     <div className="flex items-center gap-3">
-                      <div className="w-5 h-5 rounded-full border-2 border-slate-300 shrink-0 group-hover:border-blue-500 transition-colors" />
-                      <span>Choose your email alerts</span>
+                      {alertsConfigured ? (
+                        <div className="w-5 h-5 rounded-full bg-emerald-500 text-white flex items-center justify-center shrink-0 shadow-2xs">
+                          <Check className="w-3.5 h-3.5 stroke-[3]" />
+                        </div>
+                      ) : (
+                        <div className="w-5 h-5 rounded-full border-2 border-slate-300 shrink-0 group-hover:border-blue-500 transition-colors" />
+                      )}
+                      <span className={alertsConfigured ? 'line-through text-slate-400' : ''}>Choose your email alerts</span>
                     </div>
                     <span className="text-slate-400 group-hover:text-blue-600 group-hover:translate-x-0.5 transition-all text-sm font-semibold">
                       &rarr;

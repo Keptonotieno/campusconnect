@@ -19,7 +19,8 @@ export const CommandPalette: React.FC = () => {
     accounts, 
     setSelectedAccountId, 
     setOAuthModalOpen,
-    conversations
+    conversations,
+    setSelectedConversationId
   } = useApp();
 
   const [search, setSearch] = useState('');
@@ -29,6 +30,19 @@ export const CommandPalette: React.FC = () => {
       setSearch('');
     }
   }, [isCommandPaletteOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen(!isCommandPaletteOpen);
+      } else if (e.key === 'Escape' && isCommandPaletteOpen) {
+        setCommandPaletteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isCommandPaletteOpen, setCommandPaletteOpen]);
 
   if (!isCommandPaletteOpen) return null;
 
@@ -98,13 +112,13 @@ export const CommandPalette: React.FC = () => {
   });
 
   const matchedAccounts = accounts.filter((a) => 
-    a.username.toLowerCase().includes(search.toLowerCase()) ||
-    a.displayName.toLowerCase().includes(search.toLowerCase())
+    (a.username || '').toLowerCase().includes(search.toLowerCase()) ||
+    (a.displayName || '').toLowerCase().includes(search.toLowerCase())
   );
 
   const matchedConversations = conversations.filter((c) =>
-    c.customerUsername.toLowerCase().includes(search.toLowerCase()) ||
-    c.lastMessage.toLowerCase().includes(search.toLowerCase())
+    (c.customerUsername || '').toLowerCase().includes(search.toLowerCase()) ||
+    (c.lastMessage || '').toLowerCase().includes(search.toLowerCase())
   );
 
   return (
@@ -206,6 +220,7 @@ export const CommandPalette: React.FC = () => {
                 <button
                   key={conv.id}
                   onClick={() => {
+                    setSelectedConversationId(conv.id);
                     navigateTo('/app/inbox');
                     setCommandPaletteOpen(false);
                   }}

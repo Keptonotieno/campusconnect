@@ -11,6 +11,7 @@ export const SettingsPage: React.FC = () => {
     preferences,
     savePreferences,
     deleteUserAccount,
+    navigateTo,
     addToast
   } = useApp();
 
@@ -44,6 +45,13 @@ export const SettingsPage: React.FC = () => {
   const [email, setEmail] = useState(currentUser?.email || '');
   const [phone, setPhone] = useState(currentUser?.phone || '');
   const [isSendingReset, setIsSendingReset] = useState(false);
+
+  // Password Change state
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
 
   // Notifications preference toggles (strictly persisted in SQLite via /api/users/preferences)
   const [accountAlerts, setAccountAlerts] = useState<boolean>(preferences?.accountAlerts ?? true);
@@ -113,6 +121,42 @@ export const SettingsPage: React.FC = () => {
       addToast('Network Issue', 'Could not reach password reset service.', 'error');
     } finally {
       setIsSendingReset(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    if (!currentPassword || !newPassword) {
+      setPasswordError('Current password and new password are required.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError('New password and confirmation do not match.');
+      return;
+    }
+    setIsChangingPassword(true);
+    try {
+      const res = await fetch('/api/users/change-password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPasswordError(data.message || 'Could not update password.');
+        return;
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      addToast('Password Updated', data.message || 'Please sign in with your new password.', 'success');
+      navigateTo('/login');
+    } catch {
+      setPasswordError('Network error while updating password.');
+    } finally {
+      setIsChangingPassword(false);
     }
   };
 
@@ -364,12 +408,70 @@ export const SettingsPage: React.FC = () => {
 
           {/* ================= SECURITY TAB ================= */}
           {activeTab === 'SECURITY' && (
-            <div className="space-y-4 text-xs animate-in fade-in duration-150">
+            <div className="space-y-6 text-xs animate-in fade-in duration-150">
               <div>
                 <h2 className="text-xl font-bold text-slate-950">Security</h2>
                 <p className="text-slate-500 mt-1">Manage passwords and login methods.</p>
               </div>
-              <div className="pt-2">
+
+              <form onSubmit={handleChangePassword} className="space-y-4 p-4 rounded-2xl border border-slate-200 bg-slate-50/50">
+                <div>
+                  <div className="font-bold text-slate-900">Change password</div>
+                  <div className="text-slate-500 text-[11px] mt-0.5">
+                    Update your password directly. Updating your password signs out existing sessions.
+                  </div>
+                </div>
+                {passwordError && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
+                    {passwordError}
+                  </div>
+                )}
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Current password</label>
+                    <input
+                      type="password"
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                      required
+                      className="w-full bg-white border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">New password</label>
+                      <input
+                        type="password"
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        required
+                        className="w-full bg-white border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Confirm new password</label>
+                      <input
+                        type="password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        required
+                        className="w-full bg-white border border-slate-200 rounded-xl px-3.5 py-2 text-xs text-slate-900 focus:outline-none focus:border-[#1D64EC]"
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={isChangingPassword}
+                    className="px-5 py-2 rounded-xl bg-[#1D64EC] hover:bg-blue-700 text-white font-semibold text-xs shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isChangingPassword ? 'Updating...' : 'Update password'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   disabled={isSendingReset}

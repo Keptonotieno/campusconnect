@@ -39,7 +39,8 @@ import {
   setDoc, 
   onSnapshot, 
   query, 
-  where 
+  where,
+  limit
 } from 'firebase/firestore';
 import { db, auth } from '../../lib/firebase';
 import { safeExternalHref, sanitizeInstagramHandleClient } from '../../lib/urlSafety';
@@ -228,7 +229,7 @@ export const AdminPortalPage: React.FC = () => {
 
   // Real-time Firestore sync & direct dynamic fetching for universities
   useEffect(() => {
-    const universitiesRef = query(collection(db, 'universities'), where('communityEnabled', '==', true));
+    const universitiesRef = query(collection(db, 'universities'), where('communityEnabled', '==', true), limit(200));
 
     const unsubscribe = onSnapshot(
       universitiesRef,
@@ -842,7 +843,8 @@ export const AdminPortalPage: React.FC = () => {
         };
 
         // 1. Authoritative backend update in SQLite
-        const savedCampus = await updateAdminCampus(editingCampus.id, updatedCampus);
+        const savedResp = await updateAdminCampus(editingCampus.id, updatedCampus);
+        const savedCampus = (savedResp as any)?.campus || savedResp;
         const mergedCampus = { ...updatedCampus, ...(savedCampus || {}) };
 
         // 2. Optional Firestore mirror when signed into Firebase
@@ -891,7 +893,8 @@ export const AdminPortalPage: React.FC = () => {
         };
 
         // 1. Authoritative backend creation in SQLite
-        const createdCampus = await createAdminCampus(newPayload);
+        const createdResp = await createAdminCampus(newPayload);
+        const createdCampus = (createdResp as any)?.campus || createdResp;
         const persistedCampus = { ...newPayload, ...(createdCampus || {}) };
 
         // 2. Optional Firestore mirror when signed into Firebase

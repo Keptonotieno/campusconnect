@@ -172,8 +172,10 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     return rawHost.split(',')[0].trim().toLowerCase().replace(/:(80|443)$/, '');
   };
 
+  const remoteRaw = (req.socket?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '').trim();
+  const allowForwardedHost = process.env.TRUST_FORWARDED_HOST === 'true' && isTrustedProxyIp(remoteRaw);
   const allowedHosts = new Set<string>();
-  const xfh = normalizeHost(req.headers['x-forwarded-host'] as string | undefined);
+  const xfh = allowForwardedHost ? normalizeHost(req.headers['x-forwarded-host'] as string | undefined) : '';
   const directHost = normalizeHost(req.get('host'));
   if (xfh) allowedHosts.add(xfh);
   if (directHost) allowedHosts.add(directHost);
@@ -2313,7 +2315,7 @@ app.get('/api/admin/email', requireAdminAuth, async (_req: AuthenticatedAdminReq
 
 app.post('/api/admin/email/send-test', requireAdminAuth, async (req: AuthenticatedAdminRequest, res: Response) => {
   try {
-    const recipient = req.body.recipient || req.admin?.email || 'admin@campusconnect.app';
+    const recipient = (typeof req.body?.recipient === 'string' && req.body.recipient.trim()) || req.admin?.email || 'admin@campusconnect.app';
     const baseUrl = getBaseUrl(req);
     const log = await dbInstance.sendUniversityEmail({
       universityId: 'general',
@@ -2609,8 +2611,23 @@ app.post('/api/admin/submissions/:id/publish-instagram', requireAdminAuth, async
         createdAt: new Date().toISOString()
       });
 
-      const published = await publishPostToMetaGraph(createdPost.id, getBaseUrl(req));
+      let published: InstagramPost;
+      try {
+        published = await publishPostToMetaGraph(createdPost.id, getBaseUrl(req));
+      } catch (pubErr: any) {
+        sqliteStorage.upsertInstagramPost({
+          ...createdPost,
+          status: 'FAILED',
+          failureReason: pubErr?.message || 'Publishing failed'
+        });
+        throw pubErr;
+      }
       if (matchedAcc.authMode !== 'MANUAL' && !published.igPermalink && !published.igMediaId) {
+        sqliteStorage.upsertInstagramPost({
+          ...createdPost,
+          status: 'FAILED',
+          failureReason: 'Instagram Graph API did not return a confirmed permalink or media ID.'
+        });
         return res.status(502).json({
           error: 'MetaPublishUnconfirmed',
           message: 'Instagram Graph API did not return a confirmed permalink or media ID.'
@@ -2680,7 +2697,7 @@ app.post('/api/uploads/photo', requireUserOrAdminAuth, (req: AuthenticatedUserRe
     dbInstance.registerUploadedFile({
       id: stored.fileId,
       ownerUid,
-      universityId: typeof universityId === 'string' ? universityId : undefined,
+      universityId: typeof universityId === 'string' && universityId.trim() ? universityId.trim().slice(0, 128) : undefined,
       mimeType: stored.mimeType,
       ext: stored.ext,
       sizeBytes: stored.sizeBytes,

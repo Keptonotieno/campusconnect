@@ -881,7 +881,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
       id: 'eml_' + crypto.randomBytes(6).toString('hex'),
       universityId: identity.universityId,
       universityName: uniName,
-      recipient: params.recipient,
+      recipient: cleanRecipient,
       subject: `[CAMPUS DISABLED] ${params.eventType}`,
       template: params.eventType,
       status: 'FAILED',
@@ -924,7 +924,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     university_name: uniName,
     university_instagram: uniInstagram,
     student_name: params.variables.student_name || 'Student',
-    student_email: params.recipient,
+    student_email: cleanRecipient,
     submission_reference: params.variables.submission_reference || `CC-${Date.now().toString().slice(-6)}`,
     payment_amount: params.variables.payment_amount != null ? String(params.variables.payment_amount) : '6.00',
     payment_status: params.variables.payment_status || 'CONFIRMED',
@@ -1139,7 +1139,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
         return { res: lastRes, resData: lastData, attemptsUsed };
       };
 
-      console.log(`[EmailEngine] Dispatching real transactional email via Resend API (${selectedFromEmail}) to ${params.recipient}...`);
+      console.log(`[EmailEngine] Dispatching real transactional email via Resend API (${selectedFromEmail}) to ${cleanRecipient}...`);
       let { res, resData, attemptsUsed } = await dispatchResendWithRetry(resendPayload);
       metadataPayload.attempts = attemptsUsed;
       metadataPayload.resendHttpStatus = res.status;
@@ -1149,11 +1149,11 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
       if (!res.ok && (resData?.name === 'validation_error' || String(resData?.message || '').toLowerCase().includes('domain')) && selectedFromEmail !== 'onboarding@resend.dev') {
         console.warn(`[EmailEngine] Sender domain not verified in Resend (${res.status}), retrying via onboarding@resend.dev...`);
         selectedFromEmail = 'onboarding@resend.dev';
-        metadataPayload.actualFromAddress = `"${identity.senderName}" <onboarding@resend.dev>`;
+        metadataPayload.actualFromAddress = `"${safeSenderName}" <onboarding@resend.dev>`;
         metadataPayload.verifiedDomainUsed = false;
         const fallbackAttempt = await dispatchResendWithRetry({
           ...resendPayload,
-          from: `"${identity.senderName}" <onboarding@resend.dev>`
+          from: `"${safeSenderName}" <onboarding@resend.dev>`
         });
         res = fallbackAttempt.res;
         resData = fallbackAttempt.resData;
@@ -1206,7 +1206,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
           }
 
           console.warn(
-            `[EmailEngine] Resend Sandbox rejected direct delivery to ${params.recipient} (${res.status}): ${errorMsg}`
+            `[EmailEngine] Resend Sandbox rejected direct delivery to ${cleanRecipient} (${res.status}): ${errorMsg}`
           );
 
           // 1. Try SMTP fallback if full SMTP credentials exist
@@ -1220,7 +1220,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
               deliveryError = undefined;
               metadataPayload.smtpFallback = true;
               handled = true;
-              console.log(`[EmailEngine] Dispatched via SMTP fallback to ${params.recipient}. ID: ${messageId}`);
+              console.log(`[EmailEngine] Dispatched via SMTP fallback to ${cleanRecipient}. ID: ${messageId}`);
             } else {
               metadataPayload.smtpFallbackError = smtpRes.error;
               console.error(`[EmailEngine] SMTP fallback also failed:`, smtpRes.error);
@@ -1229,7 +1229,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
 
           // 2. For Admin sandbox tests, route a clearly labeled copy to the verified Resend owner inbox
           if (!handled && params.sandboxForwardToOwner && ownerEmail) {
-            const bannerHtml = `<div style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:12px 16px;border-radius:8px;margin:0 0 16px 0;font-family:sans-serif;font-size:13px;"><strong>Resend Sandbox Test Copy:</strong> Intended recipient was <strong>${escapeHtmlSafe(params.recipient)}</strong>. Delivered to your verified Resend owner inbox (<strong>${escapeHtmlSafe(ownerEmail)}</strong>) because no custom domain is verified yet at <code>resend.com/domains</code>.</div>`;
+            const bannerHtml = `<div style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:12px 16px;border-radius:8px;margin:0 0 16px 0;font-family:sans-serif;font-size:13px;"><strong>Resend Sandbox Test Copy:</strong> Intended recipient was <strong>${escapeHtmlSafe(cleanRecipient)}</strong>. Delivered to your verified Resend owner inbox (<strong>${escapeHtmlSafe(ownerEmail)}</strong>) because no custom domain is verified yet at <code>resend.com/domains</code>.</div>`;
             const forwardedHtml = renderedHtml.includes('<body')
               ? renderedHtml.replace(/(<body[^>]*>)/i, `$1\n${bannerHtml}`)
               : `${bannerHtml}\n${renderedHtml}`;
@@ -1243,12 +1243,12 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
                 'Content-Type': 'application/json'
               },
               body: JSON.stringify({
-                from: `"${identity.senderName}" <onboarding@resend.dev>`,
+                from: `"${safeSenderName}" <onboarding@resend.dev>`,
                 to: [ownerEmail],
-                reply_to: identity.replyTo || centralConfig.replyTo || identity.senderEmail,
-                subject: `[Sandbox Copy -> ${params.recipient}] ${finalSubject}`,
+                reply_to: safeReplyTo,
+                subject: `[Sandbox Copy -> ${cleanRecipient}] ${finalSubject}`,
                 html: forwardedHtml,
-                text: `Resend Sandbox Test Copy (Intended recipient: ${params.recipient})\n\n${plainText}`
+                text: `Resend Sandbox Test Copy (Intended recipient: ${cleanRecipient})\n\n${plainText}`
               }),
               signal: ownerController.signal
             }).finally(() => clearTimeout(ownerTimer));
@@ -1256,20 +1256,20 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
             metadataPayload.sandboxForwardResponse = { status: ownerRes.status, data: ownerData };
             if (ownerRes.ok && ownerData?.id) {
               messageId = ownerData.id;
-              const sameAsOwner = params.recipient.trim().toLowerCase() === ownerEmail.toLowerCase();
+              const sameAsOwner = cleanRecipient.toLowerCase() === ownerEmail.toLowerCase();
               deliveryStatus = sameAsOwner ? 'DELIVERED' : 'QUEUED';
               deliveryError = sameAsOwner
                 ? undefined
-                : `Resend Sandbox Mode blocked direct delivery to ${params.recipient} because no custom domain is verified at resend.com/domains. A preview copy was sent to your Resend owner inbox (${ownerEmail}) instead.`;
+                : `Resend Sandbox Mode blocked direct delivery to ${cleanRecipient} because no custom domain is verified at resend.com/domains. A preview copy was sent to your Resend owner inbox (${ownerEmail}) instead.`;
               metadataPayload.sandboxMode = true;
               metadataPayload.sandboxRestriction = !sameAsOwner;
-              metadataPayload.intendedRecipient = params.recipient;
+              metadataPayload.intendedRecipient = cleanRecipient;
               metadataPayload.routedViaSandboxTo = ownerEmail;
               handled = true;
               if (!sameAsOwner) {
                 failureCode = 'RESEND_SANDBOX_BLOCKED';
               }
-              console.log(`[EmailEngine] Sandbox test copy delivered to verified owner ${ownerEmail} (intended: ${params.recipient}). ID: ${messageId}`);
+              console.log(`[EmailEngine] Sandbox test copy delivered to verified owner ${ownerEmail} (intended: ${cleanRecipient}). ID: ${messageId}`);
             } else {
               const ownerErr = ownerData?.message || ownerData?.error || `Sandbox owner copy failed with status ${ownerRes.status}`;
               metadataPayload.sandboxForwardError = ownerErr;
@@ -1280,7 +1280,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
           // 3. Otherwise record cleanly as QUEUED with clear domain-verification guidance and throw explicit error
           if (!handled) {
             deliveryStatus = 'QUEUED';
-            deliveryError = `Resend Sandbox Mode blocked direct delivery to ${params.recipient}: verify a custom domain at resend.com/domains${ownerEmail ? ` (sandbox limited to ${ownerEmail})` : ''}. Raw Resend response: ${errorMsg}`;
+            deliveryError = `Resend Sandbox Mode blocked direct delivery to ${cleanRecipient}: verify a custom domain at resend.com/domains${ownerEmail ? ` (sandbox limited to ${ownerEmail})` : ''}. Raw Resend response: ${errorMsg}`;
             metadataPayload.sandboxRestriction = true;
             if (ownerEmail) {
               metadataPayload.sandboxOwnerEmail = ownerEmail;
@@ -1307,7 +1307,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     if (smtpRes.ok) {
       messageId = smtpRes.messageId || messageId;
       deliveryStatus = 'DELIVERED';
-      console.log(`[EmailEngine] Successfully sent real SMTP email via ${centralConfig.smtpHost} to ${params.recipient}. ID: ${messageId}`);
+      console.log(`[EmailEngine] Successfully sent real SMTP email via ${centralConfig.smtpHost} to ${cleanRecipient}. ID: ${messageId}`);
     } else {
       console.error(`[EmailEngine] SMTP delivery error via ${centralConfig.smtpHost}:`, smtpRes.error);
       deliveryStatus = 'FAILED';
@@ -1319,7 +1319,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
     const missingReason = centralConfig.provider === 'SMTP'
       ? `SMTP provider selected; delivery pauses until complete SMTP credentials are configured on hosting.`
       : 'Transactional email delivery is paused until Resend or SMTP credentials are configured on hosting.';
-    console.warn(`[EmailEngine] Email delivery deferred for ${params.recipient}: ${missingReason}`);
+    console.warn(`[EmailEngine] Email delivery deferred for ${cleanRecipient}: ${missingReason}`);
     deliveryStatus = 'FAILED';
     deliveryError = missingReason;
     metadataPayload.unconfiguredProvider = true;
@@ -1348,7 +1348,7 @@ export async function sendUniversityEmail(params: SendUniversityEmailParams): Pr
   // Throw explicit error instead of silently returning failed/blocked deliveries
   if (failureCode || deliveryStatus === 'FAILED' || metadataPayload.sandboxRestriction) {
     throw new EmailDeliveryError(
-      deliveryError || `Email delivery to ${params.recipient} did not complete (status: ${deliveryStatus}).`,
+      deliveryError || `Email delivery to ${cleanRecipient} did not complete (status: ${deliveryStatus}).`,
       {
         code: failureCode || 'EMAIL_DELIVERY_FAILED',
         httpStatus: failureHttpStatus,

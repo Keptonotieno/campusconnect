@@ -2979,7 +2979,7 @@ export class SQLiteStorage {
         userId,
         accountAlerts: true,
         publishingAlerts: true,
-        updatedAt: new Date().toISOString()
+        updatedAt: ''
       };
     }
     return {

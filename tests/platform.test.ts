@@ -1515,6 +1515,183 @@ test('CampusConnect End-to-End Platform Audit Suite', async t => {
       assert.ok(chunksWithReactInternals[0].startsWith('vendor-react-'));
     }
   });
+
+  await t.test('16. Regression & Lifecycle Hardening Verification', async () => {
+    const prevEmail = process.env.ADMIN_EMAIL;
+    const prevPass = process.env.ADMIN_PASSWORD;
+    const prevMfa = process.env.ADMIN_REQUIRE_MFA;
+    const prevTrustXfh = process.env.TRUST_FORWARDED_HOST;
+    const adminClient = new CookieClient(appBaseUrl);
+    const userClient = new CookieClient(appBaseUrl);
+
+    try {
+      delete process.env.TRUST_FORWARDED_HOST;
+      delete process.env.ADMIN_REQUIRE_MFA;
+      process.env.ADMIN_EMAIL = 'campusconnect@gmail.com';
+      process.env.ADMIN_PASSWORD = 'keptonotieno@gmail.com';
+
+      // A. Spoofed X-Forwarded-Host cannot bypass CSRF Origin check
+      const csrfBypassAttempt = await anon.request(
+        'POST',
+        '/api/users/login',
+        { email: 'nobody@harvard.edu', password: 'Password!123' },
+        {
+          Origin: 'https://evil.attacker.test',
+          'X-Forwarded-Host': 'evil.attacker.test'
+        }
+      );
+      assert.equal(csrfBypassAttempt.status, 403);
+      assert.equal(csrfBypassAttempt.json.error, 'CsrfBlocked');
+
+      // B. Admin /api/admin/email/send-test handles missing JSON body gracefully without 500 crash
+      const admLogin = await adminClient.request('POST', '/api/auth/admin-login', {
+        email: 'campusconnect@gmail.com',
+        password: 'keptonotieno@gmail.com'
+      });
+      assert.equal(admLogin.status, 200);
+
+      const emptyBodyRes = await fetch(`${appBaseUrl}/api/admin/email/send-test`, {
+        method: 'POST',
+        headers: {
+          Origin: appBaseUrl,
+          Cookie: admLogin.headers.get('set-cookie')?.split(';')[0] || ''
+        }
+      });
+      // Unconfigured email returns structured 400 (MISSING_CREDENTIALS), never 500 TypeError
+      assert.notEqual(emptyBodyRes.status, 500);
+
+      // C. Unsaved user preferences start with empty updatedAt, then populate upon explicit save + in-page password change
+      const regEmail = `pwrotate.${Date.now()}@harvard.edu`;
+      const regRes = await userClient.request('POST', '/api/users/register', {
+        name: 'Password Rotator',
+        email: regEmail,
+        password: 'InitialStrong#2026',
+        universitySlug: 'harvard'
+      });
+      assert.equal(regRes.status, 201);
+
+      const prefBefore = await userClient.request('GET', '/api/users/preferences');
+      assert.equal(prefBefore.status, 200);
+      assert.equal(prefBefore.json.preferences.updatedAt, '');
+
+      const prefSave = await userClient.request('PUT', '/api/users/preferences', {
+        accountAlerts: true,
+        publishingAlerts: false
+      });
+      assert.equal(prefSave.status, 200);
+      assert.ok(prefSave.json.preferences.updatedAt);
+
+      const chgRes = await userClient.request('POST', '/api/users/change-password', {
+        currentPassword: 'InitialStrong#2026',
+        newPassword: 'RotatedStrong#2027'
+      });
+      assert.equal(chgRes.status, 200);
+      assert.equal(chgRes.json.sessionRevoked, true);
+
+      // Old session cookie revoked
+      const meAfterRotate = await userClient.request('GET', '/api/users/me');
+      assert.equal(meAfterRotate.status, 401);
+
+      // Old password rejected, new password accepted
+      const oldPwLogin = await userClient.request('POST', '/api/users/login', {
+        email: regEmail,
+        password: 'InitialStrong#2026'
+      });
+      assert.equal(oldPwLogin.status, 401);
+
+      const newPwLogin = await userClient.request('POST', '/api/users/login', {
+        email: regEmail,
+        password: 'RotatedStrong#2027'
+      });
+      assert.equal(newPwLogin.status, 200);
+
+      // D. Failed admin submission IG publish transitions post from PUBLISHING -> FAILED cleanly
+      const subRes = await userClient.request('POST', '/api/submissions', {
+        universitySlug: 'harvard',
+        studentDisplayName: 'Fail Cleanup Student',
+        originalImagePath: VALID_PNG_DATA_URL,
+        watermarkedImagePath: VALID_PNG_DATA_URL,
+        caption: 'Cleanup verification post',
+        publicationConsent: true,
+        rightsConfirmed: true,
+        termsAgreed: true
+      });
+      assert.equal(subRes.status, 201);
+      const subId = subRes.json.submission.id;
+
+      const approveRes = await adminClient.request('POST', `/api/admin/submissions/${subId}/review`, {
+        decision: 'APPROVE'
+      });
+      assert.equal(approveRes.status, 200);
+
+      // Seed an OAuth account for a unique campus handle whose Meta call fails permanently
+      const failHandle = `failclean_${Date.now()}`;
+      const campusCreate = await adminClient.request('POST', '/api/admin/campuses', {
+        name: 'Cleanup Test College',
+        slug: failHandle,
+        instagramHandle: `@${failHandle}`
+      });
+      assert.equal(campusCreate.status, 201);
+
+      const failSubRes = await userClient.request('POST', '/api/submissions', {
+        universitySlug: failHandle,
+        studentDisplayName: 'Cleanup Fail Check',
+        originalImagePath: VALID_PNG_DATA_URL,
+        watermarkedImagePath: VALID_PNG_DATA_URL,
+        caption: 'Should transition to FAILED on Meta publish failure',
+        publicationConsent: true,
+        rightsConfirmed: true,
+        termsAgreed: true
+      });
+      assert.equal(failSubRes.status, 201);
+      const failSubId = failSubRes.json.submission.id;
+      await adminClient.request('POST', `/api/admin/submissions/${failSubId}/review`, { decision: 'APPROVE' });
+
+      sqliteStorage.upsertInstagramAccount({
+        id: `acc_failclean_${Date.now()}`,
+        ownerUid: 'admin',
+        businessId: 'biz_failclean',
+        igUserId: '17841400001',
+        pageId: 'fb_failclean',
+        username: failHandle,
+        displayName: 'Fail Clean Campus',
+        profilePictureUrl: 'https://cdn.example.com/a.jpg',
+        accountType: 'BUSINESS',
+        followersCount: 10,
+        followingCount: 1,
+        mediaCount: 1,
+        reach28d: null,
+        impressions28d: null,
+        interactions28d: null,
+        status: 'CONNECTED',
+        authMode: 'META_OAUTH',
+        connectedAt: new Date().toISOString(),
+        tokenExpiresAt: new Date(Date.now() + 86400000).toISOString(),
+        permissions: ['instagram_content_publish']
+      }, 'EAAG_VALID_TEST_TOKEN');
+
+      mockState.publishPermanentFail = true;
+      const failPubRes = await adminClient.request('POST', `/api/admin/submissions/${failSubId}/publish-instagram`, {
+        targetInstagramHandle: failHandle
+      });
+      assert.ok(failPubRes.status >= 400);
+
+      const matchingPosts = sqliteStorage.getInstagramPosts({}).filter(p => p.accountUsername === failHandle);
+      assert.ok(matchingPosts.length >= 1);
+      assert.equal(matchingPosts.some(p => p.status === 'PUBLISHING'), false);
+      assert.equal(matchingPosts[0].status, 'FAILED');
+    } finally {
+      mockState.publishPermanentFail = false;
+      if (prevTrustXfh === undefined) delete process.env.TRUST_FORWARDED_HOST;
+      else process.env.TRUST_FORWARDED_HOST = prevTrustXfh;
+      if (prevEmail === undefined) delete process.env.ADMIN_EMAIL;
+      else process.env.ADMIN_EMAIL = prevEmail;
+      if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+      else process.env.ADMIN_PASSWORD = prevPass;
+      if (prevMfa === undefined) delete process.env.ADMIN_REQUIRE_MFA;
+      else process.env.ADMIN_REQUIRE_MFA = prevMfa;
+    }
+  });
 });
 
 
